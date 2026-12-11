@@ -6,13 +6,22 @@
     // @lib <name> end
 
 The renderer and ShaderEditor have no #include, so consumers carry the text. Usage:
-    python3 tools/lib_sync.py [--check] [file ...]     (default: every .glsl/.comp under shaders/ and phone-import/)
+    python3 tools/lib_sync.py [--check | --list] [file ...]     (--list = the collection, one line per element)
+   (old usage:) python3 tools/lib_sync.py [--check] [file ...]     (default: every .glsl/.comp under shaders/ and phone-import/)
 --check exits 1 if any consumer is out of date.
 """
 import glob, os, re, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "shaders", "_lib")
+if "--list" in sys.argv:                      # the collection: one line per element in shaders/_lib/
+    for f in sorted(glob.glob(os.path.join(LIB, "*.glsl")) + glob.glob(os.path.join(LIB, "*.comp"))):
+        first = open(f).readline().lstrip("/ ").strip()
+        users = sum(1 for g in glob.glob(os.path.join(ROOT, "shaders", "**", "*"), recursive=True)
+                    if os.path.isfile(g) and "/_lib/" not in g and "/_attic/" not in g and g.endswith((".glsl", ".comp", ".mp"))
+                    and f"// @lib {os.path.splitext(os.path.basename(f))[0]} begin" in open(g, errors="ignore").read())
+        print(f"{os.path.basename(f):18s} used by {users:2d}  {first[:110]}")
+    sys.exit(0)
 check = "--check" in sys.argv
 files = [a for a in sys.argv[1:] if not a.startswith("--")] or sorted(
     f for pat in ("shaders/**/*.glsl", "shaders/**/*.comp", "phone-import/*.glsl", "shaders/mobile/*.glsl")

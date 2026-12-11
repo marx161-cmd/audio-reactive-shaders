@@ -26,6 +26,7 @@ actually driven by last night.
 
 import os
 import sqlite3
+import sys
 import time
 
 import numpy as np
@@ -34,7 +35,7 @@ DEFAULT_DB = os.path.expanduser(
     os.environ.get("SHADER_TRACK_DB", "~/.local/share/shader-backdrop/tracks.db")
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2       # 2: tracks.locked (2026-12-04)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS tracks (
@@ -45,7 +46,9 @@ CREATE TABLE IF NOT EXISTS tracks (
     duration_s  REAL,
     first_seen  REAL NOT NULL,
     last_seen   REAL NOT NULL,
-    play_count  INTEGER NOT NULL DEFAULT 0
+    play_count  INTEGER NOT NULL DEFAULT 0,
+    -- 1 = the name is verified (a fix / audit set it): plays never rewrite title / artist / album / length
+    locked      INTEGER NOT NULL DEFAULT 0
 );
 
 -- Several keys may point at one track (same song, different source).
@@ -112,6 +115,9 @@ def connect(path=None):
     db.execute("PRAGMA journal_mode=WAL")
     db.execute("PRAGMA foreign_keys=ON")
     db.executescript(_SCHEMA)
+    cols = {r[1] for r in db.execute("PRAGMA table_info(tracks)")}
+    if "locked" not in cols:                    # schema 1 -> 2: additive, old rows unlocked
+        db.execute("ALTER TABLE tracks ADD COLUMN locked INTEGER NOT NULL DEFAULT 0")
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version < SCHEMA_VERSION:
         db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
@@ -119,25 +125,77 @@ def connect(path=None):
     return db
 
 
+def _sf():
+    """song_features, the sibling module (lazy: it imports this one's callers' world, not the other way round)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.append(here)
+    import song_features
+    return song_features
+
+
+def _same_title(a, b):
+    """song_features._same_title (equal, equal cleaned, or one cleaned title contains the other)."""
+    return _sf()._same_title(a, b)
+
+
+def _stale_yt(db, key, title):
+    """song_features.stale_yt: a yt: key known for ANOTHER title (stale browser url)."""
+    if not key.startswith("yt:") or not title:
+        return False
+    try:
+        return _sf().stale_yt(db, key, title)
+    except Exception:                                        # noqa: BLE001 -- unknown = not stale
+        return False
+
+
 def touch_track(db, key, source=None, title=None, artist=None, album=None,
                 duration_s=None, count_play=False):
     """Find or create the track behind `key`, refresh what we know about it,
     and return its id. Metadata is only ever filled IN, never blanked: a
-    player that reports no album should not erase an album we already had."""
+    player that reports no album should not erase an album we already had.
+
+    2026-12-04: a play never undoes a corrected name. A row's title / artist /
+    album / length are rewritten only when the player's title CONFIRMS the
+    stored one (same song, e.g. a cleaner spelling) or the row has no title
+    yet; a locked row (tracks.locked, set by a name fix) is never rewritten; a
+    yt: key flagged stale (song_features.stale_yt: the url belongs to another
+    title) writes no metadata at all. Otherwise only empty fields are filled
+    when the title is unknown, and last_seen / play_count always move."""
     now = time.time()
+    title = title or None
+    stale = _stale_yt(db, key, title)
     row = db.execute("SELECT track_id FROM track_keys WHERE key = ?", (key,)).fetchone()
     if row:
-        tid = row["track_id"]
-        db.execute(
-            """UPDATE tracks SET last_seen = ?,
-                   title      = COALESCE(NULLIF(?, ''), title),
+        tid = row["track_id"] if isinstance(row, sqlite3.Row) else row[0]
+        cur = db.execute("SELECT title, locked FROM tracks WHERE id = ?", (tid,)).fetchone()
+        have_title, locked = (cur[0], cur[1]) if cur else (None, 0)
+        if locked or stale or (title and have_title and not _same_title(title, have_title)):
+            mode = "none"                       # verified row / another song's metadata: names untouched
+        elif title:
+            mode = "refresh"                    # confirmed (or first) title: the player's spelling wins
+        else:
+            mode = "fill"                       # no title to confirm: only empty fields fill in
+        if mode == "refresh":
+            sets = """title      = COALESCE(NULLIF(?, ''), title),
                    artist     = COALESCE(NULLIF(?, ''), artist),
                    album      = COALESCE(NULLIF(?, ''), album),
-                   duration_s = COALESCE(?, duration_s),
-                   play_count = play_count + ?
-               WHERE id = ?""",
-            (now, title, artist, album, duration_s, 1 if count_play else 0, tid))
+                   duration_s = COALESCE(?, duration_s), """
+            args = (title, artist, album, duration_s)
+        elif mode == "fill":
+            sets = """title      = COALESCE(NULLIF(title, ''), NULLIF(?, '')),
+                   artist     = COALESCE(NULLIF(artist, ''), NULLIF(?, '')),
+                   album      = COALESCE(NULLIF(album, ''), NULLIF(?, '')),
+                   duration_s = COALESCE(duration_s, ?), """
+            args = (title, artist, album, duration_s)
+        else:
+            sets, args = "", ()
+        db.execute(f"UPDATE tracks SET last_seen = ?, {sets}play_count = play_count + ? WHERE id = ?",
+                   (now,) + args + (1 if count_play else 0, tid))
     else:
+        if stale:                               # another song's url: the row gets no name from this play
+            title = artist = album = None
+            duration_s = None
         cur = db.execute(
             """INSERT INTO tracks (title, artist, album, duration_s,
                                    first_seen, last_seen, play_count)
@@ -149,6 +207,98 @@ def touch_track(db, key, source=None, title=None, artist=None, album=None,
             (key, tid, source, now))
     db.commit()
     return tid
+
+
+def _titles_agree(a, b):
+    """Same song title by the song_match rules -- equal, equal cleaned, or one cleaned title contains the other --
+    and the SAME recording words (Live, Instrumental, Acoustic, Sessions, Remix...: song_match.KEEP) on both sides:
+    "Tarzan (Live & In Color)" is not "Tarzan"."""
+    sm = _sf().song_match
+    ca, cb = sm.clean_title(a), sm.clean_title(b)
+    na, nb = sm.norm(ca), sm.norm(cb)
+    if not (sm.norm(a) == sm.norm(b) or na == nb or sm.contains_either(na, nb)):
+        return False
+    return sorted(set(sm.KEEP.findall(ca))) == sorted(set(sm.KEEP.findall(cb)))
+
+
+def same_recording(played, got):
+    """(bool, why): is the downloaded video `got` the song that was `played`? Both dicts artist / title /
+    duration_s. ALL of: the titles agree (_titles_agree), the lengths are both known and within max(2 s, 10 %)
+    (song_match.duration_ok), and the artists agree (song_match.artist_agrees; an "Artist - " title prefix counts).
+    Anything unknown = not verified = False."""
+    sm = _sf().song_match
+    pa, pt, pd = (played or {}).get("artist") or "", (played or {}).get("title") or "", (played or {}).get("duration_s")
+    ga, gt, gd = (got or {}).get("artist") or "", (got or {}).get("title") or "", (got or {}).get("duration_s")
+    if not pt or not gt or not _titles_agree(pt, gt):
+        return False, f"title '{pt}' vs '{gt}'"
+    if not pd or not gd or float(pd) <= 0 or float(gd) <= 0:
+        return False, "length unknown"
+    if not sm.duration_ok(float(pd), float(gd)):
+        return False, f"length {float(pd):.0f} s vs {float(gd):.0f} s"
+    want = sm.artists(pa) + sm.artists(sm._prefix(pt))
+    have = sm.artists(ga) + sm.artists(sm._prefix(gt))
+    if not want or not have or not sm.artist_agrees(want, have):
+        return False, f"artist '{pa}' vs '{ga}'"
+    return True, "same recording"
+
+
+def download_meta(path, vid=None, db=None):
+    """{artist, title, duration_s} of a downloaded file (its tags, written by music_dl: artist / title /
+    comment=yt:<id>), or of the analysed file already carrying yt:<vid> (an archive hit downloads nothing); None."""
+    import json
+    import subprocess
+    cands = [path] if path else []
+    if vid and db is not None:
+        try:
+            cands += [r[0] for r in db.execute("SELECT src FROM song_features WHERE yt = ?", (vid,))]
+        except sqlite3.Error:
+            pass
+    for p in cands:
+        if not p or not os.path.exists(p):
+            continue
+        try:
+            out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration:format_tags=artist,title",
+                                  "-of", "json", p], capture_output=True, text=True, timeout=30).stdout
+            f = json.loads(out).get("format", {})
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+        tags = {k.lower(): v for k, v in (f.get("tags") or {}).items()}
+        if tags.get("title"):
+            return {"artist": tags.get("artist") or "", "title": tags["title"],
+                    "duration_s": float(f["duration"]) if f.get("duration") else None}
+    return None
+
+
+def attach_download(db, track_id, played, vid, got, source=None):
+    """2026-12-04 (root cause of the day's wrong names): song-fetch / song-backfill used to add the yt:<id> of
+    whatever they DOWNLOADED to the track that was PLAYED. Now yt:<vid> joins `track_id` only when the download is
+    that song (same_recording on the download's own metadata `got`); otherwise it gets its OWN tracks row named
+    after the download (or, metadata unknown, no row: the pack is then named by its file). A yt:<vid> already on a
+    track stays where it is. -> (where it went: "played" | "own" | "kept" | "none", why)."""
+    key = "yt:" + vid
+    have = db.execute("SELECT track_id FROM track_keys WHERE key = ?", (key,)).fetchone()
+    if have is not None:
+        return "kept", f"{key} already on track {have[0]}"
+    ok, why = same_recording(played, got)
+    if ok:
+        add_key(db, track_id, key, source=source)
+        return "played", why
+    if not got:
+        return "none", why + "; download metadata unknown"
+    now = time.time()
+    tid = db.execute("""INSERT INTO tracks (title, artist, album, duration_s, first_seen, last_seen, play_count)
+                        VALUES (?, ?, NULL, ?, ?, ?, 0)""",
+                     (got.get("title") or None, got.get("artist") or None, got.get("duration_s"), now, now)).lastrowid
+    db.execute("INSERT INTO track_keys (key, track_id, source, added) VALUES (?, ?, ?, ?)",
+               (key, tid, (source or "") + "+own", now))
+    db.commit()
+    return "own", why
+
+
+def lock_track(db, track_id, locked=True):
+    """Mark a row's name verified (touch_track never rewrites it) or release it."""
+    db.execute("UPDATE tracks SET locked = ? WHERE id = ?", (1 if locked else 0, track_id))
+    db.commit()
 
 
 def add_key(db, track_id, key, source=None):

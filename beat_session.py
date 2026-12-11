@@ -211,7 +211,7 @@ class BeatSession:
         try:
             if self._feat_db is None:
                 self._feat_db = song_features.connect(self._db_path or song_features.DB_PATH)
-            path = song_features.lookup(self._feat_db, key)
+            path = song_features.lookup(self._feat_db, key, track)
             if path:
                 song = song_features.Song(path)
                 if song.beats.size >= 8:

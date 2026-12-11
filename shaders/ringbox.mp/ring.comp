@@ -24,22 +24,64 @@ uniform float u_fov;
 uniform ivec2 u_canvas;
 uniform int u_gw;
 #define SUBSTEPS 2
+uniform int u_frameSub;
+uniform vec4 u_star0, u_m00, u_m10, u_m20, u_m30;
+vec4 g_star, g_m0, g_m1, g_m2, g_m3;
 uniform float u_splatK;
 uniform float u_starLum;
 uniform float u_flare;
 uniform vec3 u_flareDir;
+uniform float u_sizeMax, u_sizeBig, u_sizeNorm;
+uniform int u_sizeDot;
 #define SHADOW_K 0.15
 layout(r32ui, binding = 3) uniform uimage2D cntImg;
 uniform int u_cbase;
 uniform int u_countLive;
 uniform float u_prK;
 uniform vec3 u_starV;
+uniform float u_visc;
 uniform vec4 u_hand;
 layout(r32ui, binding = 4) uniform uimage2D gridImg;
 uniform int u_gridOn;
 #define RING_GRID_N 48
+#define STIR_TOL 0.05
 #define RING_GRID_HALF 3.0
 uniform float u_handR;
+uniform vec4 u_blast;
+uniform float u_blastR;
+uniform float u_rSub, u_rGlow;
+uniform int u_noDraw;
+uniform vec2 u_band;
+layout(r32ui, binding = 5) uniform uimage2D accHotImg;
+layout(r32f, binding = 6) uniform image2D catImg;
+layout(r32ui, binding = 7) uniform uimage2D accTagImg;
+uniform float u_catP, u_catVz;
+layout(r32ui, binding = 10) uniform uimage2D accLitImg;
+uniform int u_loudOn;
+uniform vec4 u_lc0, u_lc1, u_lc2;
+uniform vec4 u_lh0, u_lh1, u_lh2;
+#define LIT_T_IN   0.9962
+#define LIT_T_OUT  0.9848
+#define LIT_P_IN   0.9945
+#define LIT_P_OUT  0.9781
+float litCone(vec3 p, vec4 src, vec3 hd, float cIn, float cOut) {
+    vec3 v = p - src.xyz;
+    float cs = dot(v, hd) * inversesqrt(max(dot(v, v), 1e-8)) * inversesqrt(max(dot(hd, hd), 1e-12));
+    return src.w * smoothstep(cOut, cIn, cs);
+}
+uniform int u_catSeed;
+uint catHash(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return x; }
+#define HOT_K 2.5
+#define RAD_NB 256
+layout(r32ui, binding = 8) uniform uimage2D radImg;
+layout(r32f, binding = 9) uniform image2D packImg;
+uniform int u_radOn, u_packOn;
+#define PLANE_FIX      1024.0
+#define PLANE_GATE_IN  3.0
+#define PLANE_GATE_OUT 6.0
+#define GRAV_MODE 6
+#define GRAV_DEC 7.0
+uniform int u_starMode;
 
 vec3 pull(vec3 c, float gm, vec3 x) {
     vec3 d = c - x;
@@ -47,11 +89,11 @@ vec3 pull(vec3 c, float gm, vec3 x) {
     return gm * d * inversesqrt(r2) / r2;
 }
 vec3 acc(vec3 x) {
-    vec3 a = pull(u_star.xyz, u_star.w, x);
-    if (u_m0.w > 0.0) a += pull(u_m0.xyz, u_m0.w, x);
-    if (u_m1.w > 0.0) a += pull(u_m1.xyz, u_m1.w, x);
-    if (u_m2.w > 0.0) a += pull(u_m2.xyz, u_m2.w, x);
-    if (u_m3.w > 0.0) a += pull(u_m3.xyz, u_m3.w, x);
+    vec3 a = pull(g_star.xyz, g_star.w, x);
+    if (g_m0.w > 0.0) a += pull(g_m0.xyz, g_m0.w, x);
+    if (g_m1.w > 0.0) a += pull(g_m1.xyz, g_m1.w, x);
+    if (g_m2.w > 0.0) a += pull(g_m2.xyz, g_m2.w, x);
+    if (g_m3.w > 0.0) a += pull(g_m3.xyz, g_m3.w, x);
     return a;
 }
 bool inside(vec3 x, vec4 m, float r) { return m.w > 0.0 && dot(x - m.xyz, x - m.xyz) < r * r; }
@@ -84,23 +126,99 @@ void main() {
     if (P.w < 0.5) return;
     vec4 V = imageLoad(velImg, ip);
     vec3 x = P.xyz, v = V.xyz;
-    float h = u_h / float(SUBSTEPS);
-    for (int k = 0; k < SUBSTEPS; k++) {
+    int fsub = max(u_frameSub, 1);
+    int nIn = SUBSTEPS * fsub;
+    float h = u_h / float(nIn);
+    g_star = u_star; g_m0 = u_m0; g_m1 = u_m1; g_m2 = u_m2; g_m3 = u_m3;
+    int hitIn = -1;
+    vec3 nb = vec3(0.0, 0.0, 1.0);
+    for (int k = 0; k < nIn; k++) {
+        if (fsub > 1) {
+            float f = (float(k) + 0.5) / float(nIn);
+            g_star = vec4(mix(u_star0.xyz, u_star.xyz, f), u_star.w);
+            g_m0 = vec4(mix(u_m00.xyz, u_m0.xyz, f), u_m0.w);
+            g_m1 = vec4(mix(u_m10.xyz, u_m1.xyz, f), u_m1.w);
+            g_m2 = vec4(mix(u_m20.xyz, u_m2.xyz, f), u_m2.w);
+            g_m3 = vec4(mix(u_m30.xyz, u_m3.xyz, f), u_m3.w);
+        }
+        vec3 rrp = x - g_star.xyz;
         v += 0.5 * h * acc(x);
         x += h * v;
         v += 0.5 * h * acc(x);
-        vec3 rr = x - u_star.xyz;
+        vec3 rr = x - g_star.xyz;
         float r2 = max(dot(rr, rr), 1e-6);
         vec3 rh = rr * inversesqrt(r2);
+        float rS1 = sqrt(r2);
+        bool inBand = rS1 > u_band.x && rS1 < u_band.y;
+        int bi = 0;
+        nb = vec3(0.0, 0.0, 1.0);
+        float gate = 1.0;
+        if (inBand && u_packOn == 1) {
+            bi = clamp(int((rS1 - u_band.x) / (u_band.y - u_band.x) * float(RAD_NB)), 0, RAD_NB - 1);
+            vec3 nl = vec3(imageLoad(packImg, ivec2(bi, 3)).r, imageLoad(packImg, ivec2(bi, 4)).r, imageLoad(packImg, ivec2(bi, 5)).r);
+            if (dot(nl, nl) > 0.5) nb = nl;
+            float tb = imageLoad(packImg, ivec2(bi, 6)).r;
+            if (tb > 0.0) gate = 1.0 - smoothstep(PLANE_GATE_IN * tb, PLANE_GATE_OUT * tb, abs(dot(rh, nb)));
+        }
+        float vn = dot(v - u_starV, nb);
+        if (u_catP > 0.0 && gate > 0.0 && dot(rrp, nb) * dot(rr, nb) <= 0.0 && abs(vn) > u_catVz) {
+            ivec2 gc = ivec2(floor((x.xy + RING_GRID_HALF) * (float(RING_GRID_N) / (2.0 * RING_GRID_HALF))));
+            if (gc.x >= 0 && gc.y >= 0 && gc.x < RING_GRID_N && gc.y < RING_GRID_N) {
+                float pc = u_catP * clamp(imageLoad(catImg, gc).r, 0.0, 1.0);
+                uint hs = catHash(uint(ip.x) * 73856093u ^ uint(ip.y) * 19349663u ^ uint(u_catSeed + k) * 83492791u);
+                if (float(hs >> 8) * (1.0 / 16777216.0) < pc) {
+                    v -= vn * nb;
+                    vec3 thC = normalize(cross(nb, rh) + vec3(1e-7)), vrC = v - u_starV;
+                    float qC = dot(cross(rr, vrC), nb) < 0.0 ? -1.0 : 1.0;
+                    float vcC = sqrt(u_star.w / max(rS1, 1e-4));
+                    v += (qC * clamp(vcC - qC * dot(vrC, thC), 0.0, abs(vn))) * thC;
+                }
+            }
+        }
         vec3 vr = v - u_starV;
         v -= h * (u_prK * u_starLum / r2) * (dot(vr, rh) * rh + vr);
+        if ((u_visc > 0.0 || u_packOn == 1) && gate > 0.0) {
+            if (inBand) {
+                float vs = 1.0, sg = 1.0;
+                if (u_packOn == 1) {
+                    float aP = imageLoad(packImg, ivec2(bi, 0)).r;
+                    vs = imageLoad(packImg, ivec2(bi, 1)).r * gate;
+                    sg = imageLoad(packImg, ivec2(bi, 2)).r;
+                    v += h * aP * rh;
+                }
+                vec3 th = normalize(cross(nb, rh) + vec3(1e-7));
+                float q = dot(cross(rr, vr), nb) < 0.0 ? -1.0 : 1.0;
+                float pK = h * u_visc * vs * 0.5 * (1.0 - q * sg);
+                if (pK > 0.0) {
+                    uint hk = catHash(uint(ip.x) * 2654435761u ^ uint(ip.y) * 40503u ^ uint(u_catSeed * 131 + k) * 2246822519u);
+                    if (float(hk & 0xffffffu) / 16777216.0 < pK) {
+                        vec3 vrad = dot(vr, rh) * rh;
+                        v = u_starV + vrad;
+                        vr = vrad;
+                    }
+                }
+                vec3 vc = th * (q * sqrt(u_star.w / rS1));
+                v -= (h * u_visc * vs) * (vr - vc);
+            }
+        }
         if (u_hand.w > 0.0) {
             vec3 dh = x - u_hand.xyz;
             float d2 = dot(dh, dh);
             v += h * u_hand.w * exp(-d2 / (u_handR * u_handR)) * dh * inversesqrt(max(d2, 1e-8));
         }
-        for (int a = 0; a < 3; a++)
-            if (abs(x[a]) > u_boxW && x[a] * v[a] > 0.0) v[a] = -u_wallE * v[a];
+        if (u_blast.w > 0.0) {
+            vec3 db = x - u_blast.xyz;
+            float d2b = dot(db, db);
+            v += h * u_blast.w * exp(-d2b / (u_blastR * u_blastR)) * db * inversesqrt(max(d2b, 1e-8));
+        }
+        if (fsub > 1 && (k + 1) % SUBSTEPS == 0 && k + 1 < nIn) {
+            if (length(x - g_star.xyz) < u_starR) hitIn = 1;
+            else if (inside(x, g_m0, u_mr.x)) hitIn = 2;
+            else if (inside(x, g_m1, u_mr.y)) hitIn = 3;
+            else if (inside(x, g_m2, u_mr.z)) hitIn = 4;
+            else if (inside(x, g_m3, u_mr.w)) hitIn = 5;
+            if (hitIn > 0) break;
+        }
     }
     if (u_flare > 0.0) {
         vec3 rh = normalize(x - u_star.xyz);
@@ -108,8 +226,11 @@ void main() {
         v += u_flareDir * (u_flare * u_h * 0.05 * pow(cone, 3.0));
     }
     bool smp = ((ip.x & 15) == 0) && ((ip.y & 15) == 0);
-    int hitSlot = -1;
-    if (dot(x - u_star.xyz, x - u_star.xyz) < u_starR * u_starR) hitSlot = 1;
+    int hitSlot = hitIn;
+    float rS = length(x - u_star.xyz);
+    if (hitSlot > 0) {}
+    else if (rS < u_starR || (rS < u_rSub && dot(v - u_starV, x - u_star.xyz) <= 0.0)) hitSlot = 1;
+    else if (rS > u_boxW) hitSlot = 7;
     else if (inside(x, u_m0, u_mr.x)) hitSlot = 2;
     else if (inside(x, u_m1, u_mr.y)) hitSlot = 3;
     else if (inside(x, u_m2, u_mr.z)) hitSlot = 4;
@@ -119,14 +240,47 @@ void main() {
         imageStore(posImg, ip, vec4(x, 0.0));
         return;
     }
-    if (smp && u_countLive == 1) imageAtomicAdd(cntImg, ivec2(u_cbase, 0), 1u);
+    vec3 rxL = x - u_star.xyz, rvL = v - u_starV;
+    vec3 Lh = cross(rxL, rvL);
+    Lh *= inversesqrt(max(dot(Lh, Lh), 1e-12));
+    bool equatorial = abs(Lh.z) >= 0.5;
+    if (smp && u_countLive == 1) {
+        imageAtomicAdd(cntImg, ivec2(u_cbase, 0), 1u);
+        if (rS > u_band.x && rS < u_band.y) {
+            imageAtomicAdd(cntImg, ivec2(u_cbase + 6, 0), 1u);
+            vec3 rx = rxL, rv = rvL;
+            float vc = sqrt(u_star.w / max(rS, 1e-4));
+            float vr = dot(rv, rx) / rS;
+            float vnn = dot(rv, nb);
+            float vt = length(rv - vr * rx / rS - vnn * nb);
+            if (max(max(abs(vr), abs(vnn)), abs(vt - vc)) > STIR_TOL * vc) imageAtomicAdd(cntImg, ivec2(u_cbase + 8, 0), 1u);
+            if (equatorial && Lh.z < 0.0) imageAtomicAdd(cntImg, ivec2(u_cbase + 9, 0), 1u);
+            if (!equatorial) imageAtomicAdd(cntImg, ivec2(u_cbase + 15, 0), 1u);
+        } else if (rS >= u_band.y) {
+            if (!(equatorial && Lh.z > 0.0))
+                imageAtomicAdd(cntImg, ivec2(u_cbase + (rS < 3.6 ? 10 : rS < 4.0 ? 11 : rS < 4.6 ? 12 : 13), 0), 1u);
+        }
+    }
+    if (smp && u_radOn == 1 && rS > u_band.x && rS < u_band.y) {
+        int rb = clamp(int((rS - u_band.x) / (u_band.y - u_band.x) * float(RAD_NB)), 0, RAD_NB - 1);
+        imageAtomicAdd(radImg, ivec2(rb, 0), 1u);
+        if (dot(Lh, nb) < 0.0) imageAtomicAdd(radImg, ivec2(rb, 1), 1u);
+        if (!equatorial) imageAtomicAdd(radImg, ivec2(rb, 2), 1u);
+        imageAtomicAdd(radImg, ivec2(rb, 3), uint(Lh.x * PLANE_FIX + PLANE_FIX + 0.5));
+        imageAtomicAdd(radImg, ivec2(rb, 4), uint(Lh.y * PLANE_FIX + PLANE_FIX + 0.5));
+        imageAtomicAdd(radImg, ivec2(rb, 5), uint(Lh.z * PLANE_FIX + PLANE_FIX + 0.5));
+        imageAtomicAdd(radImg, ivec2(rb, 6), uint(abs(dot(rxL, nb)) / rS * PLANE_FIX + 0.5));
+        if (equatorial && Lh.z < 0.0) imageAtomicAdd(radImg, ivec2(rb, 7), 1u);
+    }
     if (u_gridOn == 1 && ((ip.x & 3) == 0) && ((ip.y & 3) == 0)) {
         ivec2 gc = ivec2(floor((x.xy + RING_GRID_HALF) * (float(RING_GRID_N) / (2.0 * RING_GRID_HALF))));
-        if (gc.x >= 0 && gc.y >= 0 && gc.x < RING_GRID_N && gc.y < RING_GRID_N) imageAtomicAdd(gridImg, gc, 1u);
+        if (equatorial && gc.x >= 0 && gc.y >= 0 && gc.x < RING_GRID_N && gc.y < RING_GRID_N)
+            imageAtomicAdd(gridImg, gc, 1u);
     }
     imageStore(posImg, ip, vec4(x, 1.0));
-    imageStore(velImg, ip, vec4(v, 0.0));
+    imageStore(velImg, ip, vec4(v, V.w));
 
+    if (u_noDraw == 1) return;
     vec3 rel = x - u_ro;
     float z = dot(rel, u_fw);
     if (z <= 0.0) return;
@@ -145,10 +299,81 @@ void main() {
     if (u_m2.w > 0.0 && blocks(x, sEdge, u_m2.xyz, u_mr.z)) shade = true;
     if (u_m3.w > 0.0 && blocks(x, sEdge, u_m3.xyz, u_mr.w)) shade = true;
     float b = (shade ? SHADOW_K : 1.0) / (dS * dS) * u_starLum;
-    float w = b * u_splatK;
+    uint hz = catHash(uint(ip.x) * 2246822519u ^ uint(ip.y) * 3266489917u ^ 0x9e3779b9u);
+    float smax = max(u_sizeMax, 1.0);
+    float sz = inversesqrt(1.0 - float(hz >> 8) * (1.0 / 16777216.0) * (1.0 - 1.0 / (smax * smax)));
+    bool bigG = u_sizeBig > 0.0 && sz > u_sizeBig;
+    float w = b * u_splatK * sz * sz * (u_sizeNorm > 0.0 ? u_sizeNorm : 1.0) * (bigG ? 0.5 : 1.0);
     uint iw = uint(w);
     if (grainRand(ip) < fract(w)) iw++;
-    if (iw > 0u) imageAtomicAdd(accImg, q, iw);
+    if (iw > 0u) {
+        imageAtomicAdd(accImg, q, iw);
+        if (bigG) {
+            int dot = u_sizeDot == 3 ? 3 : 2;
+            int o0 = dot == 3 ? -1 : 0;
+            for (int dy = o0; dy < o0 + dot; dy++)
+                for (int dx = o0; dx < o0 + dot; dx++) {
+                    ivec2 qq = q + ivec2(dx, dy);
+                    if ((dx != 0 || dy != 0) && qq.x >= 0 && qq.y >= 0 && qq.x < u_canvas.x && qq.y < u_canvas.y)
+                        imageAtomicAdd(accImg, qq, iw);
+                }
+        }
+    }
+        uint tg = uint(clamp(V.w, 0.0, 7.0) + 0.5);
+        if (u_starMode == GRAV_MODE) {
+            float aS = length(pull(u_star.xyz, u_star.w, x));
+            vec4 GM4[4] = vec4[4](u_m0, u_m1, u_m2, u_m3);
+            vec3 aSum = vec3(0.0);
+            float mSum = 0.0, best = 0.0;
+            uint bj = 4u;
+            for (int j = 0; j < 4; j++) {
+                if (GM4[j].w <= 0.0) continue;
+                vec3 aj = pull(GM4[j].xyz, GM4[j].w, x);
+                float am = length(aj);
+                aSum += aj; mSum += am;
+                if (am > best) { best = am; bj = uint(j); }
+            }
+            if (bj < 4u && best > 0.0) {
+                float L = clamp(1.0 + log2(best / max(aS, 1e-30)) * (0.30103 / GRAV_DEC), 0.0, 1.0);
+                float rr = clamp(length(aSum) / mSum, 0.0, 1.0);
+                float sg = clamp((1.0 - best / mSum) / 0.75, 0.0, 1.0);
+                uint pk = (uint(L * 16383.0 + 0.5) << 18) | (uint(rr * 127.0 + 0.5) << 11) | (uint(sg * 127.0 + 0.5) << 4) | 4u | bj;
+                imageAtomicMax(accTagImg, q, pk);
+            }
+        } else
+        if (iw > 0u && tg > 0u) imageAtomicAdd(accTagImg, q, (iw << 16) | (iw * tg));
+    if (u_loudOn == 1) {
+        float lt = litCone(x, u_lc0, u_lh0.xyz, LIT_T_IN, LIT_T_OUT) + litCone(x, u_lc1, u_lh1.xyz, LIT_T_IN, LIT_T_OUT);
+        float lr = litCone(x, u_lc2, u_lh2.xyz, LIT_P_IN, LIT_P_OUT);
+        if (lt + lr > 0.0) {
+            float wl = u_splatK * sz * sz * (u_sizeNorm > 0.0 ? u_sizeNorm : 1.0) * (bigG ? 0.5 : 1.0);
+            float rnd = grainRand(ip);
+            uint it = uint(lt * wl), ir = uint(lr * wl);
+            if (rnd < fract(lt * wl)) it++;
+            if (rnd < fract(lr * wl)) ir++;
+            uint pk = (min(it, 255u) << 16) | min(ir, 255u);
+            if (pk > 0u) {
+                imageAtomicAdd(accLitImg, q, pk);
+                if (bigG) {
+                    int dot2 = u_sizeDot == 3 ? 3 : 2;
+                    int o2 = dot2 == 3 ? -1 : 0;
+                    for (int dy = o2; dy < o2 + dot2; dy++)
+                        for (int dx = o2; dx < o2 + dot2; dx++) {
+                            ivec2 qq = q + ivec2(dx, dy);
+                            if ((dx != 0 || dy != 0) && qq.x >= 0 && qq.y >= 0 && qq.x < u_canvas.x && qq.y < u_canvas.y)
+                                imageAtomicAdd(accLitImg, qq, pk);
+                        }
+                }
+            }
+        }
+    }
+    float heat = clamp((u_rGlow - rS) / max(u_rGlow - u_rSub, 1e-4), 0.0, 1.0);
+    if (heat > 0.0) {
+        float wh = HOT_K * heat * heat * heat * u_splatK;
+        uint ih = uint(wh);
+        if (grainRand(ip) < fract(wh)) ih++;
+        if (ih > 0u) imageAtomicAdd(accHotImg, q, ih);
+    }
 }
 #endif
 
@@ -159,6 +384,7 @@ layout(rgba32f, binding = 1) uniform image2D velImg;
 uniform vec3 u_ec, u_ev, u_ed;
 uniform float u_eR, u_es, u_ecos;
 uniform int u_en, u_eoff, u_epw, u_eseed;
+uniform int u_etag;
 float rnd(uint x) {
     x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
     return (float(x >> 8) + 0.5) / 16777216.0;
@@ -175,9 +401,9 @@ void main() {
     vec3 t1 = normalize(cross(d, abs(d.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0)));
     vec3 t2 = cross(d, t1);
     vec3 n = d * ct + (t1 * cos(ph) + t2 * sin(ph)) * sn;
-    float sp = u_es * min(-log(rnd(s + 2u)), 6.0);
+    float sp = u_es * min(-log(rnd(s + 2u)), 3.0);
     imageStore(posImg, ip, vec4(u_ec + n * u_eR * 1.03, 1.0));
-    imageStore(velImg, ip, vec4(u_ev + n * sp, 0.0));
+    imageStore(velImg, ip, vec4(u_ev + n * sp, float(u_etag)));
 }
 #endif
 
@@ -189,6 +415,7 @@ layout(r32ui, binding = 3) uniform uimage2D cntImg;
 uniform vec3 u_ec, u_ev, u_ed;
 uniform float u_eR, u_es, u_ecos;
 uniform int u_en, u_escan, u_eoff, u_epw, u_eseed;
+uniform int u_etag;
 float rnd(uint x) {
     x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
     return (float(x >> 8) + 0.5) / 16777216.0;
@@ -208,8 +435,25 @@ void main() {
     vec3 t1 = normalize(cross(d, abs(d.z) < 0.9 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0)));
     vec3 t2 = cross(d, t1);
     vec3 n = d * ct + (t1 * cos(ph) + t2 * sin(ph)) * sn;
-    float sp = u_es * min(-log(rnd(s + 2u)), 6.0);
+    float sp = u_es * min(-log(rnd(s + 2u)), 3.0);
     imageStore(posImg, ip, vec4(u_ec + n * u_eR * 1.03, 1.0));
-    imageStore(velImg, ip, vec4(u_ev + n * sp, 0.0));
+    imageStore(velImg, ip, vec4(u_ev + n * sp, float(u_etag)));
+}
+#endif
+
+#ifdef K_SHIFT
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(rgba32f, binding = 0) uniform image2D posImg;
+layout(rgba32f, binding = 1) uniform image2D velImg;
+uniform vec3 u_shX, u_shV;
+uniform ivec2 u_shN;
+void main() {
+    ivec2 ip = ivec2(gl_GlobalInvocationID.xy);
+    if (ip.x >= u_shN.x || ip.y >= u_shN.y) return;
+    vec4 P = imageLoad(posImg, ip);
+    if (P.w < 0.5) return;
+    vec4 V = imageLoad(velImg, ip);
+    imageStore(posImg, ip, vec4(P.xyz - u_shX, P.w));
+    imageStore(velImg, ip, vec4(V.xyz - u_shV, V.w));
 }
 #endif

@@ -59,8 +59,12 @@ import held_tone
 import beat_track
 import stem_split
 import kick_detect
+import tempo_log         # 2026-11-21 tracker tempo vs the song's cached tempo (tempo_log.jsonl)
+import live_fallback      # 2026-11-21: the LIGHT live layer that replaces the median stem split (stems / u_stem_*)
 import band_filters
 from audio_texture import AudioTexReader, WIDTH as AUDIO_TEX_WIDTH
+import song_inputs        # SONG_INPUT_SPEC.md (2026-11-19): song_* names -- validation (B.2) + the per-song layer
+import song_runtime
 import importlib.util
 
 # Real Shadertoy audio sample rate our native EasyEffects plugin actually
@@ -348,7 +352,14 @@ def pad_sw(widgets, wid):
 PAD_ALIASES = {"farming off": "ring_farm_off", "cam NORMAL/PORTRAIT": "cam_mode",
                "cam NORMAL/PORTRAIT/SHIP A/SHIP B/ON C": "cam_mode",   # 2026-10-23: 5-stop cam slider
                "NORMAL/SLINGSHOT/ROSETTE": "sys_mode", "Star WHITE/YELLOW/RED": "star_colour",
-               "mouse OFF/BOOP/GRAB": "Mouse", "STAR SLING": "Dwarf Big Shock", "MOON": "refill"}
+               "mouse OFF/BOOP/GRAB": "Mouse", "STAR SLING": "Dwarf Big Shock", "MOON": "refill",
+               # 2026-10-26 BUTTON REMOTE (ctrl_ringbox_v2 scope.md): the starbox pad is buttons only now
+               "STAR WHITE": "star_white", "STAR ORANGE": "star_orange", "STAR RED": "star_red",
+               "NORMAL": "Ring Aurora", "SLINGSHOT": "Moon Shock", "ROSETTE": "mode_rosette",
+               "VIEW": "cam_view", "RIDE": "cam_ride",
+               "MOUSE OFF": "mouse_off", "MOUSE BOOP": "mouse_boop", "MOUSE GRAB": "mouse_grab",
+               # 2026-11-04 SAVE STATES (SAVESTATE_DIR): any save-capable shader
+               "SAVE": "state_save", "LOAD": "state_load_pick", "LOAD GO": "state_load_go"}
 
 
 def pad_val_opt(widgets, wid):
@@ -487,6 +498,339 @@ def save_persist(mp):
     return tuple(float(v) for v in vals)
 
 
+# 2026-11-04 SAVE STATES (scope.md): named save slots for a compute script that defines
+#     save_state(api) -> (meta, py, arrays)   meta = JSON summary, py = picklable world, arrays = {name: ndarray}
+#     load_state(api, meta, py, arrays) -> str  (raises to refuse; the live world must stay untouched then)
+# ~/bin/backdrop-savestate drops a request in SAVESTATE_REQ ({"id", "op": save|load, "shader", "slot", "force"}); the
+# loop takes it at a frame boundary, before the compute step, once that shader is the live one, and answers in
+# SAVESTATE_RES ({"id", "ok", "msg"}). A save reads the images back on the GL thread (the ringbox's 51M grains hold the
+# picture ~1.6 s, measured live 2026-11-04) and writes the files in a thread; a load reads the files in a thread and then applies them.
+SAVESTATE_DIR = os.path.join(PERSIST_DIR, "savestates")
+SAVESTATE_REQ = os.path.join(PERSIST_DIR, "savestate_request.json")
+SAVESTATE_RES = os.path.join(PERSIST_DIR, "savestate_result.json")
+SAVESTATE_POLL = 0.25
+SAVESTATE_STALE = 240.0     # s: an older request (the CLI gave up, or a renderer restart) is never replayed
+SAVESTATE_SLOT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
+# ROUND 2 (2026-11-04, user: restarts resume "yeah", buttons on the remote): slot "autosave" is written on every exit of a
+# save-capable shader (stop / SIGTERM, the canvas self-restart, a switch away) + every SAVESTATE_AUTO_EVERY s, and loaded
+# when that shader starts unless SAVESTATE_RESUME_OFF exists. Remote ids (PAD_ALIASES): state_save (a new MMDD-HHMM
+# slot), state_load_pick (steps a pick, newest first), state_load_go (loads it); the pick shows on the sim's HUD line 2
+# through compute inputs["savestate_hud"].
+SAVESTATE_AUTO = "autosave"
+SAVESTATE_AUTO_EVERY = 3600.0
+SAVESTATE_RESUME_OFF = os.path.join(PERSIST_DIR, "savestate_resume_off")
+SAVESTATE_PICK_TTL = 30.0    # s a remote LOAD pick waits for LOAD GO
+SAVESTATE_HUD_S = 6.0        # s a SAVED / LOADING line stays on the HUD
+
+
+def _savestate_answer(rid, ok, msg):
+    print(f"savestate: {'OK' if ok else 'FAILED'} -- {msg}", file=sys.stderr, flush=True)
+    try:
+        os.makedirs(PERSIST_DIR, exist_ok=True)
+        tmp = SAVESTATE_RES + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump({"id": rid, "ok": bool(ok), "msg": msg, "t": time.time()}, fh)
+        os.replace(tmp, SAVESTATE_RES)
+    except OSError as e:
+        print(f"savestate: could not write the answer: {e}", file=sys.stderr)
+
+
+def _savestate_write(rid, slot_dir, force, meta, blob, arrays, answer=True):
+    """Thread: the slot goes to <slot>.tmp-<pid> first and is swapped in whole (an old slot only with force)."""
+    import shutil
+    tmp = f"{slot_dir}.tmp-{os.getpid()}"
+    try:
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(tmp)
+        for name, a in arrays.items():
+            np.save(os.path.join(tmp, name + ".npy"), a, allow_pickle=False)
+        with open(os.path.join(tmp, "world.pkl"), "wb") as fh:
+            fh.write(blob)
+        meta = dict(meta, bytes=int(sum(a.nbytes for a in arrays.values()) + len(blob)))
+        with open(os.path.join(tmp, "meta.json"), "w") as fh:
+            json.dump(meta, fh, indent=1)
+        old = None
+        if os.path.exists(slot_dir):
+            if not force:
+                raise FileExistsError(f"slot '{os.path.basename(slot_dir)}' exists (use --force to replace it)")
+            old = f"{slot_dir}.old-{os.getpid()}"
+            os.rename(slot_dir, old)
+        os.rename(tmp, slot_dir)
+        if old:
+            shutil.rmtree(old, ignore_errors=True)
+        msg = (f"saved '{meta.get('slot')}' ({meta['bytes'] / 1e9:.2f} GB, picture held "
+               f"{meta.get('freeze_s', 0):.2f} s){' -- ' + meta['summary'] if meta.get('summary') else ''}")
+        if answer:
+            _savestate_answer(rid, True, msg)
+        else:
+            print(f"savestate: {msg}", file=sys.stderr, flush=True)
+    except Exception as e:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if answer:
+            _savestate_answer(rid, False, f"save failed: {e}")
+        else:
+            print(f"savestate: save of '{os.path.basename(slot_dir)}' FAILED: {e}", file=sys.stderr, flush=True)
+
+
+def _savestate_read(job):
+    """Thread: read a slot into job (meta, py, arrays) or job['err']; job['done'] last."""
+    import pickle
+    try:
+        d = job["dir"]
+        with open(os.path.join(d, "meta.json")) as fh:
+            job["meta"] = json.load(fh)
+        import warnings
+        with open(os.path.join(d, "world.pkl"), "rb") as fh, warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)   # REBOUND: "reset function pointers" = the sim's load does
+            job["py"] = pickle.load(fh)
+        job["arrays"] = {fn[:-4]: np.load(os.path.join(d, fn), allow_pickle=False)
+                         for fn in sorted(os.listdir(d)) if fn.endswith(".npy")}
+    except Exception as e:
+        job["err"] = f"{type(e).__name__}: {e}"
+    job["done"] = True
+
+
+def _git_head():
+    try:
+        return subprocess.run(["git", "-C", os.path.dirname(os.path.abspath(__file__)), "rev-parse", "--short", "HEAD"],
+                              capture_output=True, text=True, timeout=2).stdout.strip()
+    except Exception:
+        return ""
+
+
+def _savestate_stage(mp):
+    stage = mp.get("compute") if mp is not None else None
+    return stage if stage is not None and stage.can_save() else None
+
+
+def _savestate_snapshot(mp, slot, why):
+    """GL thread: the live world as (slot_dir, meta, blob, arrays) -- the picture holds while the images come back."""
+    import pickle
+    stage = _savestate_stage(mp)
+    shader = os.path.basename(mp["dir"].rstrip("/"))
+    t0 = time.monotonic()
+    meta, py, arrays = stage.save_state()
+    blob = pickle.dumps(py, protocol=pickle.HIGHEST_PROTOCOL)
+    meta = dict(meta, slot=slot, shader=shader, saved=time.strftime("%Y-%m-%d %H:%M:%S"), git=_git_head(),
+                freeze_s=round(time.monotonic() - t0, 2), why=why)
+    slot_dir = os.path.join(SAVESTATE_DIR, shader, slot)
+    os.makedirs(os.path.dirname(slot_dir), exist_ok=True)
+    return slot_dir, meta, blob, arrays
+
+
+def savestate_autosave(mp, st, why, wait=True):
+    """The "autosave" slot. wait=True (an exit / a switch): written before returning, after any save in flight."""
+    if _savestate_stage(mp) is None:
+        return
+    w = st.get("writer") if st is not None else None
+    if w is not None and w.is_alive():
+        if not wait:
+            return                                   # a save is being written: the next period takes it
+        w.join()
+    try:
+        slot_dir, meta, blob, arrays = _savestate_snapshot(mp, SAVESTATE_AUTO, why)
+    except Exception as e:
+        print(f"savestate: autosave ({why}) failed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+        return
+    args = (None, slot_dir, True, meta, blob, arrays, False)
+    if wait:
+        _savestate_write(*args)
+    else:
+        st["writer"] = threading.Thread(target=_savestate_write, args=args, daemon=False)
+        st["writer"].start()
+
+
+def savestate_resume(mp):
+    """A save-capable shader just started: load its "autosave" (unless resume is off). Never fatal."""
+    stage = _savestate_stage(mp)
+    if stage is None:
+        return
+    shader = os.path.basename(mp["dir"].rstrip("/"))
+    d = os.path.join(SAVESTATE_DIR, shader, SAVESTATE_AUTO)
+    if os.path.exists(SAVESTATE_RESUME_OFF) or not os.path.isfile(os.path.join(d, "meta.json")):
+        return
+    job = {"dir": d}
+    _savestate_read(job)
+    if job.get("err"):
+        print(f"savestate: autosave of {shader} unreadable ({job['err']}) -- fresh world", file=sys.stderr, flush=True)
+        return
+    try:
+        msg = stage.load_state(job["meta"], job["py"], job["arrays"])
+        print(f"savestate: RESUMED {shader} from its autosave ({job['meta'].get('saved', '?')}) -- {msg}",
+              file=sys.stderr, flush=True)
+    except Exception as e:
+        print(f"savestate: autosave of {shader} not resumed ({e}) -- fresh world", file=sys.stderr, flush=True)
+
+
+def _savestate_slots(shader):
+    """This shader's slots, newest first: [(name, meta)]."""
+    d = os.path.join(SAVESTATE_DIR, shader)
+    out = []
+    for nm in os.listdir(d) if os.path.isdir(d) else []:
+        try:
+            if SAVESTATE_SLOT_RE.match(nm):
+                with open(os.path.join(d, nm, "meta.json")) as fh:
+                    out.append((nm, json.load(fh)))
+        except (OSError, ValueError):
+            pass
+    return sorted(out, key=lambda x: x[1].get("saved", ""), reverse=True)
+
+
+def savestate_hud(st):
+    """The HUD line for the sim (inputs["savestate_hud"]), or None."""
+    h = st.get("hud")
+    return h[0] if h and time.monotonic() < h[1] else None
+
+
+def _savestate_buttons(mp, st, presses):
+    """The remote: state_save / state_load_pick / state_load_go (PAD_ALIASES)."""
+    if not presses or not any(k in presses for k in ("state_save", "state_load_pick", "state_load_go")):
+        return
+    now = time.monotonic()
+    stage = _savestate_stage(mp)
+    if stage is None:
+        print("savestate: remote button ignored -- this shader has no save states", file=sys.stderr)
+        return
+    shader = os.path.basename(mp["dir"].rstrip("/"))
+    busy = st.get("load") is not None or (st.get("writer") is not None and st["writer"].is_alive())
+    if presses.get("state_save"):
+        if busy:
+            st["hud"] = ("SAVE: busy, again", now + SAVESTATE_HUD_S)
+        else:
+            base = time.strftime("%m%d-%H%M")
+            name, n = base, 2
+            while os.path.exists(os.path.join(SAVESTATE_DIR, shader, name)):
+                name, n = f"{base}-{n}", n + 1
+            try:
+                slot_dir, meta, blob, arrays = _savestate_snapshot(mp, name, "remote SAVE")
+                st["writer"] = threading.Thread(target=_savestate_write, daemon=False,
+                                                args=(None, slot_dir, False, meta, blob, arrays, False))
+                st["writer"].start()
+                st["hud"] = (f"SAVED {name}", now + SAVESTATE_HUD_S)
+            except Exception as e:
+                print(f"savestate: remote SAVE failed: {e}", file=sys.stderr)
+                st["hud"] = ("SAVE FAILED (log)", now + SAVESTATE_HUD_S)
+        st["pick"] = None
+    if presses.get("state_load_pick"):
+        slots = _savestate_slots(shader)
+        if not slots:
+            st["hud"], st["pick"] = ("LOAD: no slots yet", now + SAVESTATE_HUD_S), None
+        else:
+            names = [n for n, _ in slots]
+            cur = st.get("pick")
+            k = (names.index(cur[0]) + 1) % len(names) if cur and cur[0] in names and now < cur[1] else 0
+            st["pick"] = (names[k], now + SAVESTATE_PICK_TTL)
+            st["hud"] = (f"LOAD? {names[k]}", now + SAVESTATE_PICK_TTL)
+            print(f"savestate: remote pick {k + 1}/{len(names)} '{names[k]}' ({slots[k][1].get('saved', '?')}: "
+                  f"{slots[k][1].get('summary', '')}) -- LOAD GO loads it", file=sys.stderr, flush=True)
+    if presses.get("state_load_go"):
+        cur = st.get("pick")
+        if not cur or now >= cur[1]:
+            st["hud"] = ("LOAD: pick first", now + SAVESTATE_HUD_S)
+        elif busy:
+            st["hud"] = ("LOAD: busy, again", now + SAVESTATE_HUD_S)
+        else:
+            job = {"rid": None, "slot": cur[0], "dir": os.path.join(SAVESTATE_DIR, shader, cur[0]), "shader": shader}
+            st["load"] = job
+            threading.Thread(target=_savestate_read, args=(job,), daemon=True).start()
+            st["hud"], st["pick"] = (f"LOADING {cur[0]}", now + SAVESTATE_HUD_S), None
+
+
+def savestate_tick(mp, st, presses=None):
+    """Once per frame, before the compute step: finish a load whose files are read, take a new request."""
+    import pickle
+    shader = os.path.basename(mp["dir"].rstrip("/")) if mp is not None else None
+    stage = mp.get("compute") if mp is not None else None
+    job = st.get("load")
+    if job is not None and job.get("done"):
+        st["load"] = None
+        if job.get("err"):
+            _savestate_answer(job["rid"], False, f"could not read '{job['slot']}': {job['err']}")
+        elif job["shader"] != shader or stage is None:
+            _savestate_answer(job["rid"], False, f"load of '{job['slot']}' dropped: the shader changed meanwhile")
+        else:
+            try:
+                msg = stage.load_state(job["meta"], job["py"], job["arrays"])
+                _savestate_answer(job["rid"], True, f"loaded '{job['slot']}' (saved {job['meta'].get('saved', '?')})"
+                                                    f"{' -- ' + msg if msg else ''}")
+                if job["rid"] is None:
+                    st["hud"] = (f"LOADED {job['slot']}", time.monotonic() + SAVESTATE_HUD_S)
+            except Exception as e:
+                _savestate_answer(job["rid"], False, f"load of '{job['slot']}' refused: {e}")
+                if job["rid"] is None:
+                    st["hud"] = ("LOAD REFUSED (log)", time.monotonic() + SAVESTATE_HUD_S)
+    _savestate_buttons(mp, st, presses)
+    now = time.monotonic()
+    if st.get("auto_shader") != shader:                  # a new shader: its first autosave one period from now
+        st["auto_shader"], st["auto_t"] = shader, now
+    elif now - st.get("auto_t", now) >= SAVESTATE_AUTO_EVERY and st.get("load") is None:
+        st["auto_t"] = now
+        savestate_autosave(mp, st, "periodic", wait=False)
+    if now - st["t"] < SAVESTATE_POLL:
+        return
+    st["t"] = now
+    try:
+        m = os.path.getmtime(SAVESTATE_REQ)
+    except OSError:
+        return
+    if m == st["m"]:
+        return
+    try:
+        with open(SAVESTATE_REQ) as fh:
+            req = json.load(fh)
+    except (OSError, ValueError):
+        return
+    rid = req.get("id")
+    if rid == st["done_id"]:
+        st["m"] = m
+        return
+    if time.time() - float(req.get("t", 0.0)) > SAVESTATE_STALE:
+        st["m"] = m
+        return
+    if req.get("shader") != shader:
+        return                                   # the CLI is switching to that shader: wait for it
+    st["m"], st["done_id"] = m, rid
+    op, slot = req.get("op"), str(req.get("slot", ""))
+    if op != "fresh" and not SAVESTATE_SLOT_RE.match(slot):
+        return _savestate_answer(rid, False, f"bad slot name '{slot}' (letters, digits, - and _)")
+    if stage is None or not stage.can_save():
+        return _savestate_answer(rid, False, f"{shader} has no save states (its sim defines no save_state/load_state)")
+    if op == "fresh":
+        if not hasattr(stage._module, "fresh_state"):
+            return _savestate_answer(rid, False, f"{shader} has no fresh_state()")
+        try:
+            return _savestate_answer(rid, True, f"{shader}: {stage._module.fresh_state(stage)}")
+        except Exception as e:
+            return _savestate_answer(rid, False, f"fresh failed: {type(e).__name__}: {e}")
+    if st.get("load") is not None or (st.get("writer") is not None and st["writer"].is_alive()):
+        return _savestate_answer(rid, False, "busy with the previous save/load, try again in a moment")
+    slot_dir = os.path.join(SAVESTATE_DIR, shader, slot)
+    if op == "save":
+        if os.path.exists(slot_dir) and not req.get("force"):
+            return _savestate_answer(rid, False, f"slot '{slot}' exists (use --force to replace it)")
+        try:
+            t0 = time.monotonic()
+            meta, py, arrays = stage.save_state()
+            blob = pickle.dumps(py, protocol=pickle.HIGHEST_PROTOCOL)
+            held = time.monotonic() - t0
+        except Exception as e:
+            return _savestate_answer(rid, False, f"save of '{slot}' failed: {type(e).__name__}: {e}")
+        meta = dict(meta, slot=slot, shader=shader, saved=time.strftime("%Y-%m-%d %H:%M:%S"), git=_git_head(),
+                    freeze_s=round(held, 2))
+        os.makedirs(os.path.dirname(slot_dir), exist_ok=True)
+        st["writer"] = threading.Thread(target=_savestate_write, daemon=False,
+                                        args=(rid, slot_dir, bool(req.get("force")), meta, blob, arrays))
+        st["writer"].start()
+    elif op == "load":
+        if not os.path.isfile(os.path.join(slot_dir, "meta.json")):
+            return _savestate_answer(rid, False, f"no slot '{slot}' for {shader}")
+        job = {"rid": rid, "slot": slot, "dir": slot_dir, "shader": shader}
+        st["load"] = job
+        threading.Thread(target=_savestate_read, args=(job,), daemon=True).start()
+    else:
+        _savestate_answer(rid, False, f"unknown op '{op}'")
+
+
 def save_freefly(cam):
     # Atomic: renderer-adjacent tooling reads this while we write it.
     try:
@@ -556,6 +900,10 @@ def quat_rot(q, v):
     return (v[0] + 2 * c2[0], v[1] + 2 * c2[1], v[2] + 2 * c2[2])
 
 
+# 2026-11-01 (user: "just kill that second window"): windows.json is DELETED from the repo. Every entry in it costs a
+# full second Image pass per frame (measured 24 ms on binary_hole, as much as the canvas) -- it doubled the frame
+# after the reboot because the pad's "3D POV" OFF only counts while pad.json is fresh (PAD_STALE_S). The loader stays
+# for tools/window-cal, but a windows.json that appears is announced loudly below.
 def load_windows(prev_mtime):
     """-> (mtime, entries|None). None entries = unchanged since prev_mtime. A bad file keeps the old
     state (returns the new mtime with entries=None) rather than dropping every window mid-calibration."""
@@ -676,6 +1024,40 @@ DEFAULT_CANVAS_W = 2410
 DEFAULT_CANVAS_H = 2410
 
 
+# 2026-11-07 CROP SHIFT (scope.md, user): a SQUARE shader may slide each head's crop window off-centre, in canvas px:
+# landscape heads (full width) move vertically (negative = lower), portrait heads (full height) horizontally
+# (negative = left). Multipass: manifest `"crop": {"landscape": -100, "portrait": 0}`; single-pass: a
+# `// crop: landscape -100 portrait 0` line in the first 40 lines. Absent = centred. Re-read on every reload.
+_CROP_DIRECTIVE_RE = re.compile(r"^\s*//\s*crop\s*:(?P<rest>.*)$")
+CROP_SHIFT = {"landscape": 0.0, "portrait": 0.0}
+
+
+def read_shader_crop(path):
+    """{"landscape": px, "portrait": px} the active shader declares (0 = centred)."""
+    out = {"landscape": 0.0, "portrait": 0.0}
+    try:
+        if is_multipass_path(path):
+            with open(os.path.join(path, "manifest.json")) as f:
+                value = json.load(f).get("crop") or {}
+            for k in out:
+                if k in value:
+                    out[k] = float(value[k])
+        else:
+            with open(path) as f:
+                for _ in range(40):
+                    line = f.readline()
+                    if not line:
+                        break
+                    m = _CROP_DIRECTIVE_RE.match(line)
+                    if m:
+                        for k, v in re.findall(r"(landscape|portrait)\s*[:=]?\s*(-?\d+(?:\.\d+)?)", m.group("rest")):
+                            out[k] = float(v)
+                        break
+    except Exception as e:
+        print(f"read_shader_crop({path}): {e}; crop centred", file=sys.stderr)
+    return out
+
+
 def read_shader_canvas(path):
     """(w, h) the active shader declares, else the square default."""
     try:
@@ -722,10 +1104,12 @@ _XRANDR_LINE_RE = re.compile(
 _XRANDR_MODE_RE = re.compile(r"^\s+\S+\s+.*?(?P<hz>\d+\.\d+)\*")
 
 
-def detect_outputs():
+def detect_outputs(probe=True):
+    """probe=False uses `xrandr --current` (RRGetScreenResourcesCurrent: the server's current state, NO connector
+    probe / EDID reads) -- what the 5 s layout poll uses (2026-11-14)."""
     try:
         out = subprocess.run(
-            ["xrandr", "--query"], capture_output=True, text=True, timeout=5, check=True
+            ["xrandr", "--query" if probe else "--current"], capture_output=True, text=True, timeout=5, check=True
         ).stdout
     except Exception as e:
         print(f"detect_outputs: xrandr query failed ({e}), using fallback geometry", file=sys.stderr)
@@ -805,6 +1189,7 @@ def detect_outputs():
 # covers every head (canvas_per_screen: long side = full canvas), so the two
 # Dell appliance heads are downscaled ~0.8x instead of taking a 1:1 crop.
 CANVAS_W, CANVAS_H = read_shader_canvas(SHADER_PATH)
+CROP_SHIFT.update(read_shader_crop(SHADER_PATH))
 # 2026-10-15 (user): a NON-SQUARE canvas is a PORTRAIT canvas, always -- the
 # mouse/reference space is portrait, and aspect is the one portrait shape the
 # shader declared. A landscape digit order is normalised to portrait here (and
@@ -854,6 +1239,20 @@ def output_rotated(spec):
     return spec["w"] > spec["h"]
 
 
+# 2026-11-25 PRE-TURNED PORTRAIT STREAM (user: "send it a flipped picture so the Dell doesn't need to flip it"): the
+# portrait Dells' head is a plain 1920x1080 landscape output now; the blit's quarter turn puts the portrait canvas on
+# it. Which WAY it must turn depends on how the monitor is mounted: heads listed in BACKDROP_TURN_REVERSE (output
+# names or "WxH+X+Y", comma separated) turn the other way.
+_TURN_REVERSE = [t.strip() for t in os.environ.get("BACKDROP_TURN_REVERSE", "").split(",") if t.strip()]
+
+
+def turn_reverse(spec):
+    if not _TURN_REVERSE:
+        return False
+    geo = f"{spec.get('w')}x{spec.get('h')}+{spec.get('x')}+{spec.get('y')}"
+    return spec.get("name") in _TURN_REVERSE or geo in _TURN_REVERSE
+
+
 def crop_for_spec(spec):
     """UV offset+scale (+ quarter-turn flag) for blitting this output's share of
     the shared canvas (see canvas_per_screen: long side = full canvas, uniform
@@ -870,7 +1269,13 @@ def crop_for_spec(spec):
     span_v = spec["w"] * k if rot else spec["h"] * k
     uscale = min(1.0, span_u / CANVAS_W)
     vscale = min(1.0, span_v / CANVAS_H)
-    return ((1.0 - uscale) / 2.0, (1.0 - vscale) / 2.0), (uscale, vscale), (1.0 if rot else 0.0)
+    u0, v0 = (1.0 - uscale) / 2.0, (1.0 - vscale) / 2.0
+    if not canvas_portrait():                       # CROP SHIFT (square canvas only): slide along the free axis, clamped
+        if spec["w"] > spec["h"]:
+            v0 = min(max(v0 + CROP_SHIFT["landscape"] / CANVAS_H, 0.0), 1.0 - vscale)
+        elif spec["h"] > spec["w"]:
+            u0 = min(max(u0 + CROP_SHIFT["portrait"] / CANVAS_W, 0.0), 1.0 - uscale)
+    return (u0, v0), (uscale, vscale), (1.0 if rot else 0.0)
 
 OUTPUTS = detect_outputs()
 
@@ -901,7 +1306,10 @@ void main() {
     // a quarter turn so the canvas long side lands on the output long side.
     // The 4-tap cross is symmetric, so it needs no rotation of its own.
     vec2 tuv = v_uv;
-    if (uv_rot > 0.5) tuv = vec2(tuv.y, 1.0 - tuv.x);
+    // uv_rot 2.0 = the quarter turn the OTHER way (BACKDROP_TURN_REVERSE, 2026-11-25: a head whose monitor is
+    // mounted the other way round, so the receiving machine needs no rotation of its own)
+    if (uv_rot > 1.5) tuv = vec2(1.0 - tuv.y, tuv.x);
+    else if (uv_rot > 0.5) tuv = vec2(tuv.y, 1.0 - tuv.x);
     vec2 uv = uv_offset + tuv * uv_scale;
     vec4 col = 0.25 * (texture(src_tex, uv + vec2(-tap.x, -tap.y)) + texture(src_tex, uv + vec2(tap.x, -tap.y))
                      + texture(src_tex, uv + vec2(-tap.x, tap.y)) + texture(src_tex, uv + vec2(tap.x, tap.y)));
@@ -970,6 +1378,7 @@ out vec4 fragColor;
 
 def load_program(ctx, path):
     src = open(path).read()
+    song_inputs.check([src])     # B.2: song_* names / types / highp (raises SongInputError -> a load error)
     if "#if defined VERTEX_SHADER" not in src:
         # No hand-written harness in this file at all -- treat it as a raw
         # Shadertoy export and synthesize the same two-half structure our
@@ -1237,7 +1646,7 @@ def load_static_image_texture(ctx, path, filter_mode=None):
 
 
 def load_static_array_texture(ctx, path, mm, filter_mode=None):
-    # filter_mode (manifest "static_texture_filters"): "nearest" | "linear_wrap".
+    # filter_mode (manifest "static_texture_filters"): "nearest" | "linear_wrap" | "mip_wrap".
     # Default by dtype: f32 -> nearest (exact per-pixel bake data), f16 ->
     # linear_wrap (the disk sim field). The Kerr-Newman disk passages are f16
     # but per-pixel exact, so they set "nearest" explicitly.
@@ -1260,9 +1669,16 @@ def load_static_array_texture(ctx, path, mm, filter_mode=None):
     for i in range(layers):
         tex.write(np.ascontiguousarray(mm[i]).tobytes(), viewport=(0, 0, i, w, h, 1))
     lin = mode == "linear_wrap"
-    tex.filter = (moderngl.LINEAR, moderngl.LINEAR) if lin else (moderngl.NEAREST, moderngl.NEAREST)
-    tex.repeat_x = lin
-    tex.repeat_y = False
+    if mode == "mip_wrap":
+        # 2026-12-05 (canyon scan atlas): tiling materials sampled at any distance -- mip levels,
+        # trilinear, both axes wrap.  The shader picks the level itself (textureLod).
+        tex.build_mipmaps()
+        tex.filter = (moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR)
+        tex.repeat_x = tex.repeat_y = True
+    else:
+        tex.filter = (moderngl.LINEAR, moderngl.LINEAR) if lin else (moderngl.NEAREST, moderngl.NEAREST)
+        tex.repeat_x = lin
+        tex.repeat_y = False
     _ARRAY_TEX_CACHE[key] = (mtime, tex)
     print(f"array texture {path}: {layers}x{h}x{w}x{comps} f32 "
           f"({mm.nbytes / 1e9:.2f} GB) uploaded", file=sys.stderr)
@@ -1473,6 +1889,12 @@ PRIMARY_SWAP_INTERVAL = int(os.environ.get("SHADER_PRIMARY_SWAP_INTERVAL", "1"))
 # interval is only there to keep the flip cheap.
 SECONDARY_SWAP_INTERVAL = int(os.environ.get("SHADER_SECONDARY_SWAP_INTERVAL", "1"))
 
+# 2026-11-01 GPU timer queries (SHADER_GPU_TIMING=1): real GPU ms per frame for the canvas render, the window
+# views and each head's blit+swap, added to the perfseg line as gpu_*. Diagnostic only: reading the results at
+# the end of the frame is a GPU sync, so leave it off in normal operation.
+GPU_TIMING = os.environ.get("SHADER_GPU_TIMING", "0") == "1"
+_pass_ms, _pass_n = {}, {}
+
 # iChannel0-3 are rebound to different textures every pass, every frame --
 # always GL texture units 0-3 (whichever texture -- a buffer, a static PNG,
 # or the live audio texture -- is wired to that channel this pass, since
@@ -1526,12 +1948,32 @@ STEM_ROWS = 4
 # here (the v11 disk's old one-off hook was moved out to
 # shaders/_attic/schwarz_orrery_v11.mp/NOTE_disk_compute_hook.md).
 #
-# Exposed textures sit at fixed units from here up, clear of
-# EXTRA_STATIC_TEXTURE_UNIT_START's range (currently 9..17). Samplers bound
-# for a single dispatch use a scratch range above that, so a dispatch never
-# disturbs what the render passes see.
+# Exposed textures sit in the FREE WINDOW between the song textures and the
+# scratch range: 24..39, sixteen slots.  GL_MAX_TEXTURE_IMAGE_UNITS is 32 on
+# this card, but that limit is the number of ACTIVE samplers one stage may
+# have, not the largest legal unit number -- a sampler's unit only has to stay
+# below GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS (160 here, measured 2026-12-02), so
+# 24..39 is legal for the Image pass as long as the per-stage sampler COUNT
+# stays <= 32.  (The old comment claimed the exposes had to end at 31, which
+# capped every scene at eight of them and left the ninth -- the river level --
+# with nowhere to go: monsoon_raven had all eight in use.)
+#
+# Reserved ranges, checked against each other at load time by
+# check_sampler_units() (called from load_multipass):
+#     0..8    bands / stems / kickflat / single-pass iChannel0-3 / MP_BANDS_UNIT
+#     9..17   manifest static_textures (up to 15 before they would reach the song
+#             range; 16-17 held in reserve for the Vegas city layer)
+#     18..23  song_* textures (song_input/song_input_names.json desktop_unit)
+#     24..47  compute stage exposes (this window; 16 -> 24 units on 2026-12-05: monsoon_raven
+#             reached 17 once the ground march got its two bound textures -- base, detail
+#             block, bounds, bolts, bloom, mesh tile x3, jet vapor x3)
+#     48..    compute-only scratch samplers for one dispatch
+# Units 9..23 are only assigned the way the table reads when the shader actually
+# uses that range (statics count up from 9; a scene that declares no song_*
+# texture never binds 18..23), so the check is per shader, not global.
 COMPUTE_EXPOSE_UNIT_START = 24
-COMPUTE_SCRATCH_UNIT_START = 40
+COMPUTE_EXPOSE_UNITS = 24          # 24..47: the free window before the scratch range
+COMPUTE_SCRATCH_UNIT_START = 48
 # How often the stage's GPU time is measured and logged (seconds).
 COMPUTE_TIMING_PERIOD = 10.0
 
@@ -1652,6 +2094,16 @@ class ComputeStage:
         # sim.py reads them as api.inputs without a readback: boop (count), boop_xy (canvas px), reset (count)
         self.inputs = {"boop": 0, "boop_xy": (0.0, 0.0), "reset": 0}
         self._render_progs = []
+        # moderngl binds a texture to ITS default unit whenever one is created, written, read or
+        # mip-mapped, and that default is GL_MAX_TEXTURE_IMAGE_UNITS - 1 = 31 -- inside the expose
+        # window (24..47).  Whatever a scene had exposed as its 8th texture was silently replaced
+        # by the next texture the stage touched (2026-12-05: monsoon_raven's detail coverage read
+        # 0 as soon as the block's bound texture was created).  Park the default far above every
+        # range the renderer uses.
+        try:
+            self.ctx.default_texture_unit = int(self.ctx.info["GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS"]) - 1
+        except Exception as e:
+            print(f"compute stage: could not move moderngl's default texture unit ({e!r})", file=sys.stderr)
         self._mp = None
         self._timing_last = 0.0
         self.gpu_ms = None
@@ -1676,12 +2128,15 @@ class ComputeStage:
         for k, v in (defines or {}).items():
             head += f"#define {k} {v}\n"
         src = head + self._common + "\n" + open(os.path.join(self.dir, file)).read()
+        song_inputs.check([src])                     # B.2 on the kernel's compilation unit
         prog = self.ctx.compute_shader(src)
-        for name, unit in (("bands", MP_BANDS_UNIT), ("stems", STEMS_UNIT), ("kickflat", KICK_UNIT)):
+        for name, unit in (("bands", MP_BANDS_UNIT), ("stems", STEMS_UNIT), ("kickflat", KICK_UNIT),
+                           ("bands_db", MP_BANDS_UNIT)):
             try:
                 prog[name].value = unit
             except KeyError:
                 pass
+        song_runtime.bind_sampler_units(prog)
         self._kernels.append(prog)
         return prog
 
@@ -1721,6 +2176,13 @@ class ComputeStage:
 
     def expose(self, uniform, tex):
         if uniform not in self._exposed:
+            if len(self._exposed) >= COMPUTE_EXPOSE_UNITS:
+                raise RuntimeError(
+                    f"compute stage {self.dir}: expose() # {len(self._exposed) + 1} -- the renderer has "
+                    f"{COMPUTE_EXPOSE_UNITS} expose units ({COMPUTE_EXPOSE_UNIT_START}.."
+                    f"{COMPUTE_EXPOSE_UNIT_START + COMPUTE_EXPOSE_UNITS - 1}); the next one would "
+                    f"collide with the compute scratch range at {COMPUTE_SCRATCH_UNIT_START} "
+                    f"(already exposed: {sorted(self._exposed)})")
             unit = COMPUTE_EXPOSE_UNIT_START + len(self._exposed)
             self._exposed[uniform] = [unit, tex]
             for p in self._render_progs:
@@ -1736,6 +2198,29 @@ class ComputeStage:
     def buffer(self, letter):
         b = self._mp["buffers"][letter]
         return b["tex"][b["cur"]]
+
+    def read_buffer_rows(self, letter, rows):
+        """the first `rows` rows of a buffer as float32 (rows, w, 4). A state readback that does not pull the whole
+        canvas: binary_orrery_music's director resynced its clock from 3 rows of a 1280x2856 buffer and the full
+        tex.read() stalled the frame 60-70 ms at every rest start (2026-11-12)."""
+        b = self._mp["buffers"][letter]
+        w, h = b["tex"][b["cur"]].size
+        rows = max(1, min(int(rows), h))
+        raw = b["fbo"][b["cur"]].read(viewport=(0, 0, w, rows), components=4, dtype="f4")
+        return np.frombuffer(raw, dtype=np.float32).reshape(rows, w, 4)
+
+    # ---- save states (SAVESTATE_DIR) ----
+    def can_save(self):
+        return hasattr(self._module, "save_state") and hasattr(self._module, "load_state")
+
+    def save_state(self):
+        return self._module.save_state(self)
+
+    def load_state(self, meta, py, arrays):
+        msg = self._module.load_state(self, meta, py, arrays)
+        for unit, tex in self._exposed.values():     # a load may have rebound units; restore what the passes read
+            tex.use(location=unit)
+        return msg
 
     # ---- renderer side ----
     def attach(self, mp, render_progs):
@@ -1838,6 +2323,11 @@ def compile_mp_pass(ctx, common_src, code_src):
         prog["kickflat"].value = KICK_UNIT
     except KeyError:
         pass
+    try:                                     # E.1 alias: bands_db = the desktop's bands (same object, same unit)
+        prog["bands_db"].value = MP_BANDS_UNIT
+    except KeyError:
+        pass
+    song_runtime.bind_sampler_units(prog)    # song_table / song_curves / ... on their fixed units (18-23)
     return prog
 
 
@@ -1872,6 +2362,93 @@ def read_shader_target_fps(path):
     return DEFAULT_TARGET_FPS
 
 
+_SAMPLER_GL_TYPE_FLOOR = 0x8B5C     # GL_FLOAT_MAT4: every uniform type above this is a sampler
+
+
+def sampler_units_of(prog):
+    """The sampler uniforms a compiled program actually kept: [(name, gl_type)], arrays counted
+    per element.  The driver drops a declared-but-unread sampler, so this is the real active set
+    -- the number GL's per-stage limit applies to."""
+    out = []
+    try:
+        members = prog._members
+    except AttributeError:           # a moderngl without the introspection: nothing to check
+        return out
+    for name, u in members.items():
+        if not isinstance(u, moderngl.Uniform):
+            continue
+        if u.gl_type <= _SAMPLER_GL_TYPE_FLOOR:
+            continue
+        out.extend([(name, u.gl_type)] * max(1, int(getattr(u, "array_length", 1))))
+    return out
+
+
+def check_sampler_units(n_static, n_expose, uses_song_textures, progs=(), ctx=None, label=""):
+    """Fail LOUDLY at load on a sampler-unit collision (2026-12-02, river-level).
+
+    Every range the renderer binds has a fixed home (see COMPUTE_EXPOSE_UNIT_START).  Three
+    things must hold for every shader, or a scene samples somebody else's texture with no error
+    anywhere -- the class of bug that shows up hours later as "the river reads the bloom":
+
+      1. the reserved ranges THIS shader uses are pairwise disjoint (statics vs song vs exposes
+         vs the audio block vs the scratch range),
+      2. each program keeps no more sampler uniforms than GL_MAX_TEXTURE_IMAGE_UNITS (32 here;
+         a unit number may legally be higher, the COUNT may not),
+      3. no program declares a sampler whose unit value is outside [0, GL_MAX_COMBINED...).
+
+    Raises ValueError naming the offending range.  Called from load_multipass (the canonical
+    path); the single-pass path binds no statics and no exposes, so it only ever touches 0..8
+    (audio) and 18..23 (song), which cannot meet."""
+    spans = [("audio/bands (bands, stems, kickflat, iChannel0-3, MP_BANDS_UNIT)", 0, MP_BANDS_UNIT)]
+    if n_static:
+        spans.append(("manifest static_textures", EXTRA_STATIC_TEXTURE_UNIT_START,
+                      EXTRA_STATIC_TEXTURE_UNIT_START + n_static - 1))
+    if uses_song_textures:
+        spans.append(("song_* textures", song_runtime.FIRST_SONG_UNIT,
+                      song_runtime.FIRST_SONG_UNIT + len(song_runtime.SAMPLER_UNITS) - 1))
+    if n_expose:
+        spans.append(("compute exposes", COMPUTE_EXPOSE_UNIT_START,
+                      COMPUTE_EXPOSE_UNIT_START + n_expose - 1))
+    for i in range(len(spans)):
+        for j in range(i + 1, len(spans)):
+            a, b = spans[i], spans[j]
+            if a[1] <= b[2] and b[1] <= a[2]:
+                raise ValueError(
+                    f"sampler units{(' ' + label) if label else ''}: '{a[0]}' wants "
+                    f"{a[1]}..{a[2]} and '{b[0]}' wants {b[1]}..{b[2]} -- they overlap. Shrink "
+                    f"one of them (statics count up from {EXTRA_STATIC_TEXTURE_UNIT_START}, exposes "
+                    f"from {COMPUTE_EXPOSE_UNIT_START}, song from {song_runtime.FIRST_SONG_UNIT}); "
+                    f"see COMPUTE_EXPOSE_UNIT_START in renderer.py.")
+    if ctx is not None and progs:
+        limit = int(ctx.info.get("GL_MAX_TEXTURE_IMAGE_UNITS", 0) or 0)
+        combined = int(ctx.info.get("GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS", 0) or 0)
+        for p in progs:
+            mine = sampler_units_of(p)
+            if limit and len(mine) > limit:
+                raise ValueError(
+                    f"sampler units{(' ' + label) if label else ''}: a program declares {len(mine)} "
+                    f"sampler uniforms, GL_MAX_TEXTURE_IMAGE_UNITS is {limit} -- drop a static "
+                    f"texture or an expose. Declared: {sorted(set(nm for nm, _ in mine))}")
+        if combined:
+            for p in progs:
+                for nm, _t in sampler_units_of(p):
+                    # an IMAGE uniform (layout(binding = N) uniform image2D ...) is not a sampler:
+                    # it names an image unit, and reading its value back is not reliable -- now
+                    # and then it returned garbage and the load died with "bK is bound to unit
+                    # -21390236" (bolt.comp, seen 3 times on 2026-12-05).  GL_IMAGE_1D ..
+                    # GL_UNSIGNED_INT_IMAGE_2D_MULTISAMPLE_ARRAY = 0x904C .. 0x906C.
+                    if 0x904C <= int(_t) <= 0x906C:
+                        continue
+                    try:
+                        unit = int(p[nm].value)
+                    except Exception:
+                        continue
+                    if not 0 <= unit < combined:
+                        raise ValueError(
+                            f"sampler units{(' ' + label) if label else ''}: {nm} is bound to unit "
+                            f"{unit}, outside [0, GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS={combined})")
+
+
 def load_multipass(ctx, vbo, mp_dir):
     """Raises on any failure (missing manifest, bad JSON, compile error) --
     caller (try_reload) keeps the previous good state on failure, same
@@ -1891,6 +2468,16 @@ def load_multipass(ctx, vbo, mp_dir):
     buf_h = max(1, int(round(CANVAS_H * MP_BUFFER_SCALE)))
     bloom_w = max(1, int(round(CANVAS_W * MP_BLOOM_SCALE)))
     bloom_h = max(1, int(round(CANVAS_H * MP_BLOOM_SCALE)))
+
+    # B.2 (SONG_INPUT_SPEC.md): every pass's compilation unit (common + pass code) is validated BEFORE anything is
+    # compiled, so a song_* error is a plain load error (startup falls back, a reload keeps the previous program).
+    song_units = [common_src + "\n" + open(os.path.join(mp_dir, f)).read()
+                  for f in [f"buffer_{l.lower()}.glsl" for l in MULTIPASS_BUFFER_LETTERS] + ["image.glsl"]
+                  if os.path.isfile(os.path.join(mp_dir, f))]
+    song_inputs.check(song_units)
+    uses_song_textures = song_runtime.declares_song_texture(
+        song_units + [open(os.path.join(mp_dir, f)).read() for f in sorted(os.listdir(mp_dir))
+                      if f.endswith(".comp") or f == "compute_common.glsl"])
 
     buffers = {}
     for letter in MULTIPASS_BUFFER_LETTERS:
@@ -1960,6 +2547,9 @@ def load_multipass(ctx, vbo, mp_dir):
                 continue
             channels[ch] = {"type": "tex", "_tex": resolve_static(pass_name, ch)}
 
+    n_static = len(manifest.get("static_textures", {}))
+    # SONG_INPUT_SPEC.md D2 + the shared unit map: fail before the expensive texture load.
+    check_sampler_units(n_static, 0, uses_song_textures, ctx=ctx, label=stem)
     extra_static = load_extra_static_textures(ctx, manifest)
     extra_progs = [b["prog"] for b in buffers.values()] + [image_prog]
     for uniform_name, tex, unit in extra_static:
@@ -1985,6 +2575,12 @@ def load_multipass(ctx, vbo, mp_dir):
     }
     if compute is not None:
         compute.attach(mp, extra_progs)
+    # the full unit map, now that the expose count is known: any collision or per-stage overflow
+    # is a load error (the running shader stays, see try_reload) instead of a silent wrong sampler
+    check_sampler_units(n_static, len(compute._exposed) if compute is not None else 0,
+                        uses_song_textures,
+                        progs=extra_progs + (compute.programs() if compute is not None else []),
+                        ctx=ctx, label=stem)
     return mp
 
 
@@ -2050,7 +2646,12 @@ def render_multipass(ctx, mp, canvas_fbo, audio_channel_tex):
         write_idx = 1 - b["cur"]
         b["fbo"][write_idx].use()
         ctx.clear(0.0, 0.0, 0.0, 1.0)
+        if GPU_TIMING: ctx.finish(); _tp = time.monotonic()
         b["vao"].render(moderngl.TRIANGLE_STRIP)
+        if GPU_TIMING:
+            ctx.finish(); _pass_ms[letter] = _pass_ms.get(letter, 0.0) + (time.monotonic() - _tp) * 1000.0; _pass_n[letter] = _pass_n.get(letter, 0) + 1
+            if _pass_n[letter] % 120 == 0:
+                print("gpu pass %s: %.2f ms/frame (%dx%d)" % (letter, _pass_ms[letter] / 120.0, buf_w, buf_h), file=sys.stderr); _pass_ms[letter] = 0.0
         b["cur"] = write_idx
 
     bind_mp_wiring(mp["image_prog"], mp["image_wiring"], mp, audio_channel_tex, "Image")
@@ -2074,7 +2675,9 @@ def render_windows(ctx, mp, presenters, win_state, audio_channel_tex):
         win_state["m"] = m
         if entries is not None:
             win_state["entries"] = entries
-            print(f"windows: {len(entries)} window(s) active", file=sys.stderr)
+            print(f"windows: {len(entries)} window(s) active"
+                  + (" -- WARNING: each one is a full second Image pass per frame (windows.json was removed 2026-11-01)"
+                     if entries else ""), file=sys.stderr)
     prog = mp["image_prog"]
     drew = False
     for idx, p in enumerate(presenters):
@@ -2113,6 +2716,81 @@ def render_windows(ctx, mp, presenters, win_state, audio_channel_tex):
             prog["u_view_fov"].value = 1.0
         except KeyError:
             pass
+
+
+def load_any(ctx, vbo, path):
+    """Load whichever mode `path` resolves to -- a single-pass .glsl file (prog/vao set, mp None) or a multipass .mp
+    directory (mp set, prog/vao None). Raises on failure. (main()'s do_load; module level so the startup fallback can
+    be exercised in a throwaway process.)"""
+    if is_multipass_path(path):
+        return None, None, load_multipass(ctx, vbo, path), [], [], False
+    new_prog = load_program(ctx, path)
+    new_vao = ctx.vertex_array(new_prog, [(vbo, "2f", "in_pos")])
+    new_tex, new_sizes, new_live_audio = load_channel_textures(ctx, path)
+    return new_prog, new_vao, None, new_tex, new_sizes, new_live_audio
+
+
+# ---- STARTUP FALLBACK (SONG_INPUT_SPEC.md B.2, 2026-11-19). A shader that fails at STARTUP used to raise out of main():
+# the process died and systemd (Restart=always, RestartSec=2) restarted it forever = dark screens in a loop. Now: log the
+# error, load the last shader that loaded successfully, and if that fails too a built-in dim red screen. The renderer
+# never exits for a shader error; fixing the shader + `touch active_shader.txt` reloads it as always.
+LAST_GOOD_FILE = os.path.expanduser("~/.cache/shader-backdrop/last_good_shader")
+BUILTIN_FALLBACK_FILE = os.path.expanduser("~/.cache/shader-backdrop/builtin_fallback.glsl")
+BUILTIN_FALLBACK_SRC = """// built-in fallback (renderer.py): shown when the active shader AND the last good one fail to load at startup
+#if defined VERTEX_SHADER
+in vec2 in_pos;
+void main() { gl_Position = vec4(in_pos, 0.0, 1.0); }
+#elif defined FRAGMENT_SHADER
+out vec4 fragColor;
+void main() { fragColor = vec4(0.18, 0.0, 0.0, 1.0); }
+#endif
+"""
+
+
+def write_last_good(path):
+    try:
+        os.makedirs(os.path.dirname(LAST_GOOD_FILE), exist_ok=True)
+        tmp = LAST_GOOD_FILE + ".tmp"
+        with open(tmp, "w") as fh:
+            fh.write(os.path.abspath(path) + "\n")
+        os.replace(tmp, LAST_GOOD_FILE)
+    except OSError as e:
+        print(f"last_good_shader: {e}", file=sys.stderr)
+
+
+def read_last_good():
+    try:
+        with open(LAST_GOOD_FILE) as fh:
+            return fh.read().strip() or None
+    except OSError:
+        return None
+
+
+def startup_load(load, path, log=None):
+    """-> (loaded_path, load(loaded_path) result). Never raises for a shader error (see STARTUP FALLBACK)."""
+    log = log or (lambda m: print(m, file=sys.stderr, flush=True))
+    try:
+        res = load(path)
+        write_last_good(path)
+        return path, res
+    except Exception as e:
+        log(f"startup: shader {path} failed to load -- falling back instead of exiting:\n{e}")
+        for line in str(e).splitlines():
+            if line.startswith("song input:"):
+                log(f"SongInput error {line}")
+    good = read_last_good()
+    if good and os.path.abspath(good) != os.path.abspath(path) and os.path.exists(good):
+        try:
+            res = load(good)
+            log(f"startup: running the last good shader {good}")
+            return good, res
+        except Exception as e:
+            log(f"startup: last good shader {good} failed too:\n{e}")
+    os.makedirs(os.path.dirname(BUILTIN_FALLBACK_FILE), exist_ok=True)
+    with open(BUILTIN_FALLBACK_FILE, "w") as fh:
+        fh.write(BUILTIN_FALLBACK_SRC)
+    log("startup: running the built-in fallback (dim red)")
+    return BUILTIN_FALLBACK_FILE, load(BUILTIN_FALLBACK_FILE)
 
 
 def create_output_window(spec, share=None):
@@ -2168,19 +2846,15 @@ def main():
     vbo = ctx.buffer(quad.tobytes())
 
     def do_load(path):
-        """Load whichever mode `path` resolves to -- a single-pass .glsl
-        file (prog/vao set, mp None) or a multipass .mp directory (mp set,
-        prog/vao None). Raises on failure; caller decides whether that's
-        fatal (startup) or ignorable (try_reload keeps the previous good
-        state, same contract load_program() always had)."""
-        if is_multipass_path(path):
-            return None, None, load_multipass(ctx, vbo, path), [], [], False
-        new_prog = load_program(ctx, path)
-        new_vao = ctx.vertex_array(new_prog, [(vbo, "2f", "in_pos")])
-        new_tex, new_sizes, new_live_audio = load_channel_textures(ctx, path)
-        return new_prog, new_vao, None, new_tex, new_sizes, new_live_audio
+        """Load whichever mode `path` resolves to (load_any). Raises on failure; at startup startup_load() falls back
+        (never exits for a shader error), try_reload keeps the previous good state."""
+        return load_any(ctx, vbo, path)
 
-    prog, vao, mp, channel_textures, channel_sizes, channel0_is_live_audio = do_load(SHADER_PATH)
+    # SONG_INPUT_SPEC.md: the per-song layer (song_* uniforms / textures); idle for shaders that declare none
+    song_rt = song_runtime.SongRuntime(ctx)
+    _loaded_path, (prog, vao, mp, channel_textures, channel_sizes, channel0_is_live_audio) = \
+        startup_load(do_load, SHADER_PATH)
+    savestate_resume(mp)                         # SAVE STATES: a save-capable shader resumes its autosave
 
     def active_programs():
         # Every compiled program that needs this frame's uniform values --
@@ -2257,6 +2931,11 @@ def main():
             p["bands"].value = 0
         except KeyError:
             pass
+        try:                                 # E.1 alias: bands_db = bands (single-pass: unit 0)
+            p["bands_db"].value = 0
+        except KeyError:
+            pass
+        song_runtime.bind_sampler_units(p)   # song textures on their fixed units (18-23)
         try:
             p["stems"].value = STEMS_UNIT
         except KeyError:
@@ -2278,6 +2957,9 @@ def main():
         bind_static_samplers(prog)
 
     apply_single_pass_bindings()
+    song_rt.attach(active_programs())            # which programs declare song_* / alias names (none = no cost)
+    # the shader's own `// READ` lines (analysis/song_read/SONG_READ.md): declared values from the song cache
+    song_rt.set_reads(song_inputs.ReadLayer(song_inputs.shader_units(SHADER_PATH)))
 
     def current_mtime():
         return mp_newest_mtime(SHADER_PATH) if is_multipass_path(SHADER_PATH) else os.path.getmtime(SHADER_PATH)
@@ -2343,21 +3025,45 @@ def main():
         # landscape-digit declaration of the same portrait canvas is not a
         # false alarm.
         decl_canvas = read_shader_canvas(SHADER_PATH)
-        if set(decl_canvas) != {CANVAS_W, CANVAS_H}:
-            print(f"canvas: {os.path.basename(SHADER_PATH)} declares "
-                  f"{decl_canvas[0]}x{decl_canvas[1]} but this renderer started "
-                  f"with {CANVAS_W}x{CANVAS_H}; RESTART REQUIRED to apply "
-                  f"(~/bin/shader-renderer-ctl.sh start)", file=sys.stderr)
+        canvas_changed = set(decl_canvas) != {CANVAS_W, CANVAS_H}
         try:
             new_prog, new_vao, new_mp, new_tex, new_sizes, new_live_audio = do_load(SHADER_PATH)
         except Exception as e:
             print(f"shader reload failed, keeping previous program:\n{e}", file=sys.stderr)
+            for line in str(e).splitlines():
+                if line.startswith("song input:"):
+                    print(f"SongInput error {line}", file=sys.stderr)
             return
+        if canvas_changed:
+            # 2026-11-01 (user: "make them talk so the renderer gets an auto restart"): the canvas is fixed at startup
+            # (canvas_tex / fbo / multipass buffers), so a shader that declares another one is applied by RESTARTING --
+            # the unit has Restart=always, RestartSec=2, and active_shader.txt already names the new shader. Only after
+            # the new shader compiled (above), so a broken shader cannot start a restart loop.
+            print(f"canvas: {os.path.basename(SHADER_PATH)} declares {decl_canvas[0]}x{decl_canvas[1]}, this renderer "
+                  f"runs {CANVAS_W}x{CANVAS_H}: restarting to apply it", file=sys.stderr, flush=True)
+            savestate_autosave(mp, savestate, "canvas restart")   # SAVE STATES: the leaving world, written first
+            sys.stderr.flush()
+            os._exit(0)
 
+        # 2026-11-01 (user: "when you reload you reset the stage"): a multipass shader can list the buffers whose
+        # contents a reload must CARRY OVER (manifest "carry_state": ["B"]) -- the state texels (camera, clocks,
+        # bodies, meteors) survive an edit of the shader, so the scene keeps playing and an A/B edit is measured at
+        # the same moment. Only buffers present on both sides with the same resolution; the frame counter never
+        # resets, so a state pass gated on iFrame < 2 stays warm. A restart of the renderer still starts fresh.
+        if mp is not None and new_mp is not None:
+            for letter in new_mp["manifest"].get("carry_state") or []:
+                ob, nb = mp["buffers"].get(letter), new_mp["buffers"].get(letter)
+                if ob is not None and nb is not None and ob["res"] == nb["res"]:
+                    data = ob["tex"][ob["cur"]].read()
+                    for t in nb["tex"]:
+                        t.write(data)
+                    nb["cur"] = ob["cur"]
+                    print(f"reload: carried buffer {letter} ({ob['res'][0]}x{ob['res'][1]}) -- the stage continues", file=sys.stderr)
         # Release whatever the previous mode was using -- a reload can
         # switch modes entirely (single-pass <-> multipass), not just swap
         # programs within the same mode.
         if mp is not None:
+            savestate_autosave(mp, savestate, "switch / reload")   # SAVE STATES: the leaving world, written first
             release_multipass(mp)
         if vao is not None:
             vao.release()
@@ -2374,9 +3080,23 @@ def main():
         prog, vao, mp = new_prog, new_vao, new_mp
         channel_textures, channel_sizes, channel0_is_live_audio = new_tex, new_sizes, new_live_audio
         apply_single_pass_bindings()
+        song_rt.attach(active_programs())
+        song_rt.set_reads(song_inputs.ReadLayer(song_inputs.shader_units(SHADER_PATH)))
+        write_last_good(SHADER_PATH)             # STARTUP FALLBACK: the newest shader that loaded
+        savestate_resume(mp)
 
         mode = "multipass" if mp is not None else "single-pass"
         print(f"shader reloaded: {SHADER_PATH} ({mode})", file=sys.stderr)
+        # CROP SHIFT (2026-11-07): re-read live; re-crop every head when it changed
+        new_crop = read_shader_crop(SHADER_PATH)
+        if new_crop != CROP_SHIFT:
+            CROP_SHIFT.update(new_crop)
+            print(f"crop: shift landscape {new_crop['landscape']:+.0f} px, portrait {new_crop['portrait']:+.0f} px", file=sys.stderr)
+            try:
+                for pr in presenters:
+                    pr["uv_offset"], pr["uv_scale"], pr["uv_rot"] = crop_for_spec(pr["spec"])
+            except NameError:
+                pass                                   # first load: the presenters are built from crop_for_spec anyway
 
     # Offscreen canvas the real shader renders into, once per frame, at the
     # full envelope size (widest x tallest output). Lives under the primary
@@ -2499,6 +3219,20 @@ def main():
     music = music_state.MusicState(N_BANDS, np_source=beat_sess.np,
                                    delay_fn=read_audio_delay_seconds)
     replay = song_replay.Replay()        # 2026-10-20 silent song-replay test mode (song_replay.py)
+    # LIGHT LIVE FALLBACK (2026-11-21, live_fallback.py; analysis/REWORK_TODO.md "LIVE CHAIN = LIGHT FALLBACK"): the
+    # stems texture + u_stem_* come from cheap band-flux drum accents and a light harmonic follower (or the playing
+    # song's cached GPU hits / stem loudness), not the 0.4 s median stem split. kick_detect (u_kick, kickflat), the
+    # beat tracker, held_tone and music_state stay. SHADER_LIVE_FALLBACK=0 = the old median stem split (way back).
+    live_fb = None
+    if os.environ.get("SHADER_LIVE_FALLBACK", "1") != "0":
+        try:
+            live_fb = live_fallback.LiveFallback(N_BANDS, np_source=beat_sess.np, delay_fn=read_audio_delay_seconds)
+        except Exception as e:
+            print(f"live_fallback disabled: {e}", file=sys.stderr)
+    tlog = tempo_log.TempoLog() if live_fb is not None else None
+    print(f"live layer: {'light fallback (live_fallback.py)' if live_fb is not None else 'median stem split'}",
+          file=sys.stderr)
+    song_rt.set_sources(beat_sess.np, read_audio_delay_seconds, replay)   # the song clock's time sources (C.1)
     # Diagnostic capture (scope.md 2026-10-13 synthetic clock): when
     # SHADER_CAPTURE_JSONL is set, append one JSON line per drawn frame with the
     # scalars the fallback gate will read. Off by default; never affects render.
@@ -2605,7 +3339,15 @@ def main():
                             win = stem_split.window_frames(rate_hz)
                         idx = pick_delayed_index(
                             snap, time.monotonic() - read_audio_delay_seconds())
-                        if idx is not None:
+                        if idx is not None and live_fb is not None:
+                            # light fallback (live_fallback.tick): rows 0..3 + u_stem_* from the flux accents / the
+                            # cached hits and the light harmonic follower; same names, same layout as the split's
+                            tex, scalars, drawn_row, _fb = live_fallback.tick(
+                                live_fb, snap, idx, rate_hz, comp_rows, time.monotonic(),
+                                live_fallback.max_shift_frames(band_delay_s, rate_hz))
+                            out = {"drums": tex[0], "bass": tex[1], "tonal": tex[2], "onset": tex[3],
+                                   "track": live_fallback.tracker_row(tex, drawn_row, live_fb)}
+                        elif idx is not None:
                             half = win // 2
                             lo = max(0, idx - half)
                             hi = min(len(snap), idx + half + 1)
@@ -2613,6 +3355,8 @@ def main():
                             np.nan_to_num(rows, copy=False, nan=0.0,
                                           posinf=0.0, neginf=0.0)
                             out = stem_splitter.split(rows, idx - lo, rate_hz)
+                            out["track"] = out["drums"]
+                            drawn_row = None
                             tex = np.empty((STEM_ROWS, N_BANDS), dtype="f4")
                             tex[0] = out["drums"]
                             tex[1] = out["bass"]
@@ -2623,6 +3367,7 @@ def main():
                                 "u_stem_bass": float(out["bass"].max()),
                                 "u_stem_tonal": float(out["tonal"].max()),
                             }
+                        if idx is not None:
                             try:                        # clear long-held notes (held_tone.py)
                                 scalars.update(held.update(out["tonal"]))
                             except Exception as e:
@@ -2641,10 +3386,15 @@ def main():
                             lf = int(beat_track.LOOKAHEAD_FUTURE_S * rate_hz)
                             blo = max(0, idx - lp)
                             bhi = min(len(snap), idx + lf + 1)
-                            bodf = kick_detect._flux(comp_rows(snap, blo, bhi, rate_hz))
+                            bodf = (live_fallback.odf_window(live_fb, snap, blo, bhi)   # same numbers, no re-stack
+                                    if live_fb is not None else None)
+                            if bodf is None:
+                                bodf = kick_detect._flux(comp_rows(snap, blo, bhi, rate_hz))
                             scalars.update(beat_tracker.update(
-                                out["drums"], snap[idx]["timestamp"],
+                                out["track"], snap[idx]["timestamp"],
                                 time.monotonic(), (bodf, idx - blo, rate_hz)))
+                            if tlog is not None:
+                                tlog.update(live_fb, scalars)
                             # Sets the tracker's reference for the NEXT sample
                             # when the song is recognised, and records this one
                             # when it is not.
@@ -2665,7 +3415,8 @@ def main():
                             scalars["u_drum_mid"] = kick_detect.range_weight(kick, "mid")    # snare body, toms
                             scalars["u_drum_high"] = kick_detect.range_weight(kick, "high")  # snare rattle, hats
                             drawn = dict(snap[idx])
-                            drawn["bands"] = comp_rows(snap, idx, idx + 1, rate_hz)[0].tolist()
+                            drawn["bands"] = (drawn_row if drawn_row is not None
+                                              else comp_rows(snap, idx, idx + 1, rate_hz)[0]).tolist()
                             try:
                                 scalars.update(music.update(drawn, out["tonal"], scalars,
                                                             time.monotonic()))
@@ -2701,7 +3452,133 @@ def main():
                 time.sleep(0.05)
             time.sleep(0.0008)
 
-    threading.Thread(target=audio_reader_thread, daemon=True,
+    # ---- RUST AUDIO (2026-11-22, AUDIO_RUST_HANDOFF.md): SHADER_AUDIO_RUST=1 = the live analysis runs in its own
+    # process (shader-audio, crate audio-core) and publishes ONE finished block (/dev/shm/shader_analysis, 60/s). This
+    # thread then only copies the block into audio_state and adds what still lives in Python: the cached-song parts
+    # (beat map steering via beat_session -> a `ref` event, cached hits / stem loudness, the song's sections), the
+    # silent replay mode, the tempo log. Unset = audio_reader_thread above, unchanged (the way back).
+    class _RustTracker:
+        """What beat_session needs from a tracker: steer it, and its onset value for learning a new song."""
+        last_odf = 0.0
+        steer = True          # False while shader-audio runs its own song layer (--song-layer): it steers itself
+        send = staticmethod(lambda text: False)
+
+        def set_reference(self, phase, tbeat, count=None, bpb=None):
+            if not self.steer:
+                return
+            bar = int(bpb) if bpb and bpb > 1 and count is not None else 0
+            c = float(count) if bar else float(phase) % 1.0     # with no bar lock only the phase matters
+            self.send(f"ref {time.monotonic_ns()} {c!r} {float(tbeat)!r} {bar}")
+
+        def clear_reference(self):
+            if self.steer:
+                self.send("ref_clear")
+
+    def audio_rust_thread():
+        import shared_analysis
+        rd, rd_check, last_seq, last_ta, last_replay = None, 0.0, None, None, 0.0
+        proxy = _RustTracker()
+        beat_sess.tracker = proxy
+        pad = lambda v: np.concatenate([np.asarray(v, dtype="f4"), np.zeros(N_BANDS - len(v), dtype="f4")])
+        while True:
+            try:
+                now = time.monotonic()
+                if rd is None or (now - rd_check > 2.0 and rd.stale_layout()):
+                    try:
+                        rd = shared_analysis.AnalysisReader()
+                        proxy.send = rd.send
+                        print(f"audio: Rust block {rd.size} bytes ({len(rd.uniform_names)} uniforms)", file=sys.stderr)
+                    except (OSError, ValueError, KeyError) as e:
+                        rd = None
+                        print(f"audio: no Rust block yet ({e}) -- is shader-audio.service running?", file=sys.stderr)
+                        time.sleep(2.0)
+                        continue
+                if now - rd_check > 2.0:
+                    rd_check = now
+                if replay.active(now):              # silent SONG REPLAY test mode, as in audio_reader_thread
+                    if now - last_replay >= STEM_UPDATE_PERIOD:
+                        last_replay = now
+                        rframe, ru = replay.tick(now, META_FEATURES)
+                        scalars = dict(audio_state[0][2])
+                        scalars.update(ru)
+                        audio_state[0] = (rframe, np.zeros((STEM_ROWS, N_BANDS), dtype="f4"), scalars,
+                                          np.zeros(N_BANDS, dtype="f4"))
+                    time.sleep(0.0008)
+                    continue
+                blk = rd.read()
+                if blk is None or int(blk["seq"]) == last_seq:
+                    time.sleep(0.003)
+                    continue
+                last_seq = int(blk["seq"])
+                scalars = rd.uniforms(blk)
+                info = rd.info(blk)
+                proxy.last_odf = info.get("beat_odf", 0.0)
+                # 2026-11-22 stage 3: with shader-audio --song-layer the block already holds the playing song's beat
+                # map lock, analysed hits / levels and sections -- the Python overlays below are then skipped (the
+                # objects stay fed: music.song for the frame loop, live_fb's song time for the tempo log, beat_session
+                # for learning songs that have no analysis).
+                layer = info.get("song_layer", 0.0) > 0.5
+                proxy.steer = not layer
+                prev = audio_state[0]
+                t_audio = float(blk["t_audio"])
+                if t_audio != last_ta or prev[0] is None:
+                    # a fresh drawn row (while nothing plays the block only moves the clock: keep the last frame, as
+                    # the Python thread does -- the synthetic clock is motion-only)
+                    last_ta = t_audio
+                    bands = pad(blk["bands"])
+                    drawn = {"timestamp": t_audio, "n_bands": N_BANDS, "bands": bands}
+                    for name in META_FEATURES:
+                        drawn[name] = scalars[f"u_{name}"]
+                    tex = np.zeros((STEM_ROWS, N_BANDS), dtype="f4")
+                    for r, name in enumerate(("drums", "bass", "tonal", "onset")):
+                        tex[r, :len(blk[name])] = blk[name]
+                    kick = pad(blk["kickflat"])
+                    if live_fb is not None and layer:
+                        live_fb._poll_song(now)
+                    elif live_fb is not None:
+                        ov = live_fallback.cache_overlay(live_fb, bands, now)
+                        if ov is not None:
+                            tex[0] = ov[0]
+                            scalars.update(ov[1])
+                else:
+                    drawn, tex, kick = prev[0], prev[1], prev[3]
+                for name in META_FEATURES:           # the frame loop sets these from the drawn frame itself
+                    scalars.pop(f"u_{name}", None)
+                beat_sess.update()                   # steers the Rust tracker (ref / ref_clear) or records the song
+                if tlog is not None:
+                    tlog.update(live_fb, scalars)
+                live_changes = scalars["u_ms_change"]
+                try:
+                    ms = music.cached_overlay(now, scalars["u_beat_count"], live_changes,
+                                              on_new_track=None if layer else (lambda: rd.send("new_track")))
+                    if not layer:
+                        scalars["u_ms_change"] = live_changes + float(music.changes)
+                        if ms is not None:
+                            scalars.update(ms)
+                except Exception as e:               # never take the audio thread down
+                    print(f"music_state (cache): {e}", file=sys.stderr)
+                audio_state[0] = (drawn, tex, scalars, kick)
+                if capture_fh is not None:
+                    capture_fh.write(json.dumps({
+                        "t": round(now, 3), "bt": round(scalars.get("u_beat_count", -1.0), 3),
+                        "conf": round(scalars.get("u_beat_conf", -1.0), 4), "bpm": round(scalars.get("u_beat_bpm", -1.0), 2),
+                        "kick": round(scalars.get("u_kick", 0.0), 4), "dmid": round(scalars.get("u_drum_mid", 0.0), 4),
+                        "dhi": round(scalars.get("u_drum_high", 0.0), 4), "rms": round(float(drawn.get("rms", 0.0)), 4),
+                        "onset": round(float(drawn.get("onset", 0.0)), 4), "flux": round(float(drawn.get("flux", 0.0)), 4),
+                        "ms_src": scalars.get("u_ms_source", -1.0), "ms_score": round(info.get("music_score", -1.0), 4),
+                        "mode": "synth" if info.get("mode", 0.0) > 0.5 else "live",
+                        "cur_a": [round(float(x), 4) for x in scalars.get("u_ms_cur_a", ())],
+                        "cur_b": [round(float(x), 4) for x in scalars.get("u_ms_cur_b", ())],
+                        "ms_change": scalars.get("u_ms_change", -1.0), "src": info.get("beat_source", -1.0),
+                    }) + "\n")
+            except Exception as e:
+                print(f"audio_rust_thread: {e}", file=sys.stderr)
+                time.sleep(0.05)
+            time.sleep(0.002)
+
+    audio_rust = os.environ.get("SHADER_AUDIO_RUST", "0") == "1"
+    print(f"audio analysis: {'Rust block (shader-audio)' if audio_rust else 'Python thread'}", file=sys.stderr)
+    threading.Thread(target=audio_rust_thread if audio_rust else audio_reader_thread, daemon=True,
                      name="audio-reader").start()
 
     # ---- X POLLER (2026-10-20, perfseg + py-spy: the X11 round trips query_pointer / query_keymap took a MEDIAN 4-5 ms and
@@ -2741,7 +3618,10 @@ def main():
             raise RuntimeError("x poller: no keymap yet")
         return k
 
-    def read_mouse_real():
+    def read_mouse_real(steer=False):
+        # 2026-11-01 (binary_orrery mouse control): while the steer key is held, z = held mouse buttons as a bit mask
+        # (1 left, 2 middle, 4 right, from QueryPointer's global button state -- no focus needed) and w = 1.0, so a
+        # shader can tell "the hand is driving" from the audio mouse (z = w = 0). Otherwise zw stay 0 as before.
         # Real X11 pointer position, mapped into canvas space via the
         # primary output's own crop offset within the canvas (the primary
         # window is where iMouse is most meaningful -- no shader here
@@ -2773,6 +3653,10 @@ def main():
             p = _xptr()
             mx = float((p.root_x - primary_spec["x"]) * k + crop_x)
             my = float(CANVAS_H - ((p.root_y - primary_spec["y"]) * k + crop_y))
+            if steer:
+                m = int(getattr(p, "mask", 0))
+                btn = (1.0 if m & 256 else 0.0) + (2.0 if m & 512 else 0.0) + (4.0 if m & 1024 else 0.0)
+                return (mx, my, btn, 1.0)
             return (mx, my, 0.0, 0.0)
         except Exception:
             return (0.0, 0.0, 0.0, 0.0)
@@ -2794,6 +3678,38 @@ def main():
         crop_x = (CANVAS_W - spec["w"] * k) / 2.0
         crop_y = (CANVAS_H - spec["h"] * k) / 2.0
         return (float((px - spec["x"]) * k + crop_x), float(CANVAS_H - ((py - spec["y"]) * k + crop_y)))
+
+    def backdrop_ptr():
+        # 2026-11-21 FREE GRAB (shaders/ctrl_ringbox.mp/scope.md): the plain mouse ON THE BACKDROP for sims that edit with it
+        # directly (ctrl_ringbox FREE map): (x, y canvas px y-up through EXACTLY the blit's mapping, buttons 1 left 2 middle
+        # 4 right, shift held, over_backdrop, valid). over_backdrop = the root's child under the pointer is one of OUR
+        # windows (or none): a pointer over any real window reads 0, so its clicks are never taken. No grab, no X events:
+        # the X poller's latest QueryPointer answer (no extra round trip).
+        try:
+            qp = _xptr()
+        except Exception:
+            return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        ch = getattr(qp, "child", 0)
+        cid = int(getattr(ch, "id", ch) or 0)
+        over = 1.0
+        if cid:
+            try:
+                over = 1.0 if cid in {int(glfw.get_x11_window(p_["window"])) for p_ in presenters} else 0.0
+            except Exception:
+                over = 0.0
+        spec = OUTPUTS[0]
+        for sp in OUTPUTS:
+            if sp["x"] <= qp.root_x < sp["x"] + sp["w"] and sp["y"] <= qp.root_y < sp["y"] + sp["h"]:
+                spec = sp
+                break
+        (ou, ov), (su, sv), rot = crop_for_spec(spec)
+        vx = (qp.root_x - spec["x"]) / max(spec["w"], 1)
+        vy = 1.0 - (qp.root_y - spec["y"]) / max(spec["h"], 1)
+        tx, ty = (vy, 1.0 - vx) if rot > 0.5 else (vx, vy)
+        m = int(getattr(qp, "mask", 0))
+        btn = (1.0 if m & 0x100 else 0.0) + (2.0 if m & 0x200 else 0.0) + (4.0 if m & 0x400 else 0.0)
+        return (float((ou + tx * su) * CANVAS_W), float((ov + ty * sv) * CANVAS_H), btn,
+                1.0 if m & 0x1 else 0.0, over, 1.0)
 
     def read_mouse_synthetic(frame):
         # Audio-driven iMouse: u_centroid (spectral brightness, independent
@@ -2874,6 +3790,7 @@ def main():
     hand = {"alt": False, "rst": False, "boop": 0, "reset": 0, "xy": (0.0, 0.0)}
     gyro = {"m": -1.0, "active": False, "xy": (0.0, 0.0, 0.0), "prev": None}
     persist_last = {"t": 0.0, "dir": None, "saved": None}
+    savestate = {"t": 0.0, "m": None, "done_id": None, "load": None, "writer": None}   # SAVESTATE_DIR
     autozoom = {"m": -1.0, "v": 0.0}
     cam_target = {"m": -1.0, "t": (0.0, 0.0, 0.0, 0.0), "id": 0.0}
     autodive = {"m": -1.0, "on": False, "beats": 0.0, "last": None, "id": None}
@@ -2895,7 +3812,7 @@ def main():
            "wheel": 0.0, "ids": None, "frenzy": 0.5, "pocket": 0.0,
            "peri_q0": None, "peri_cq0": VIEW_IDENTITY}   # PERISCOPE: the phone's / the camera's pose at engage
     # the Xbox controller (GAMEPAD_FILE): mtime cache + last press counters (taps are edge-diffed per frame)
-    xb = {"m": -1.0, "doc": None, "alive": 0.0, "prev_press": None, "map": XB_LAYER_MAP, "map_m": None}
+    xb = {"m": -1.0, "doc": None, "alive": 0.0, "prev_press": None, "map": XB_LAYER_MAP, "map_m": None, "vpress": {}}
 
     def autodive_next():
         # the same step as `backdrop-dive next`: stop idx+1, or 1 past the last
@@ -3018,7 +3935,7 @@ def main():
 
             Cheap because the canvas is a FIXED size: nothing is reallocated
             here, only window geometry and each window's crop rect."""
-            fresh = detect_outputs()
+            fresh = detect_outputs(probe=False)
             changed = False
             for i, spec in enumerate(fresh):
                 if i >= len(presenters):
@@ -3056,7 +3973,10 @@ def main():
         last_layout_check = time.monotonic()
         last_root_geom = None
 
-        while not any(glfw.window_should_close(p["window"]) for p in presenters):
+        import signal
+        stop_req = {"v": False}
+        signal.signal(signal.SIGTERM, lambda *a: stop_req.update(v=True))   # systemd stop: leave the loop, autosave
+        while not stop_req["v"] and not any(glfw.window_should_close(p["window"]) for p in presenters):
             t0 = time.monotonic()
             glfw.poll_events()
             t1 = time.monotonic()
@@ -3072,9 +3992,14 @@ def main():
                 # the full xrandr re-detect when the root geometry actually
                 # changed, which is exactly what a rotate/resize does.
                 # `get_geometry()` is a plain X round-trip, no DRM probe.
+                # 2026-11-14: the root size alone missed the Pixel output's portrait <-> landscape flip (the fixed-anchor
+                # VKMS layout keeps the screen 4280x3200 both ways), so a renderer restart was needed after every rotate.
+                # Now: every output's geometry from `xrandr --current` (no connector probe, so no DRM/EDID cost).
                 try:
                     g = primary_xdisp.screen().root.get_geometry()
-                    root_geom = (g.width, g.height)
+                    cur = subprocess.run(["xrandr", "--current"], capture_output=True, text=True, timeout=3).stdout
+                    root_geom = (g.width, g.height, tuple(sorted(
+                        l.split(" (")[0] for l in cur.splitlines() if " connected" in l)))
                 except Exception:
                     root_geom = None
                 if root_geom != last_root_geom:
@@ -3121,7 +4046,7 @@ def main():
             # wobble, so music shook the camera whenever Super was held.
             super_held = read_steer()
             steering = super_held > 0.5
-            cur_mouse = read_mouse_real() if steering else read_mouse(last_frame)
+            cur_mouse = read_mouse_real(steer=True) if steering else read_mouse(last_frame)
             set_uniform("iMouse", cur_mouse)
             cam_elev, cam_yaw, cam_zoom = read_camera()
             set_uniform("u_cam_elev", cam_elev)
@@ -3265,6 +4190,10 @@ def main():
             # mistyped look identical from here -- this line is what tells the two apart.
             if impulses:
                 print("pad press: %s" % ", ".join(sorted(impulses)), file=sys.stderr)
+            pad["press"] = dict(impulses)                    # 2026-10-26: every press by id, for the sims (pad_press)
+            for mk, mv in (("mouse_off", 0), ("mouse_boop", 1), ("mouse_grab", 2)):   # BUTTON REMOTE mouse modes
+                if impulses.get(mk):
+                    pad["mouse_btn"] = (mv, time.time())
             dclicks = {}
             for d, n in pdpad.items():
                 prev = pad["prev_dpad"].get(d, 0)
@@ -3407,6 +4336,9 @@ def main():
             #   4 FLY    drag = fly: up/down along the view, sideways strafes
             #   5 METEOR a click = a meteor aimed at the cursor (sims read inputs["mouse"]: dwarf_box)
             mm = max(0, min(5, int(round(pad_val(pwidgets, "Mouse"))))) if "Mouse" in pwidgets else 0
+            mb = pad.get("mouse_btn")                        # 2026-10-26: MOUSE OFF/BOOP/GRAB buttons; the newer of button vs dial wins
+            if mb is not None and ("Mouse" not in pwidgets or mb[1] >= float(pwidgets["Mouse"].get("t", 0.0))):
+                mm = mb[0]
             # (2026-10-19 py-spy: X round trips were 14 % of the main thread -- no query at all while the dial is OFF, and ONE
             # query for both the button and the position while it is on)
             mbtn, mxy = False, pad.get("m_prev") or (0.0, 0.0)
@@ -3505,7 +4437,10 @@ def main():
             pad["refill"] = impulses.get("refill", 0.0)
             pad["star_tint"] = impulses.get("star_tint", 0.0)
             pad["farm_off"] = pad_sw(pwidgets, "ring_farm_off")   # ringbox RING FARM OFF switch (2026-10-22)
-            pad["sliders"] = {k: pad_val_opt(pwidgets, k) for k in ("cam_mode", "sys_mode", "star_colour")}
+            # 2026-11-09: Hue1/Hue2/Pocket added for goo_tunnel's ctrl-style pins (absent widget -> None -> the
+            # sim treats it as AUTO; every other sim ignores the extra keys).
+            pad["sliders"] = {k: pad_val_opt(pwidgets, k) for k in ("cam_mode", "sys_mode", "star_colour",
+                                                                    "Hue1", "Hue2", "Pocket", "HueShift")}
             pad["mode_fire"] = (impulses.get("mode_recover", 0.0),
                                 impulses.get("mode_rosette", 0.0))
             # "Speed": a DroidPad STEP_SLIDER is a FLOAT over minValue..maxValue -- 0..10 here
@@ -3546,6 +4481,8 @@ def main():
             # Same contracts as the block above: an ABSENT widget reads exactly where the app
             # would leave an untouched one, and no dial may treat "absent" as "zero" unless zero
             # is its real rest (see pads/README.md -- `Split` needs the -1 sentinel for that).
+            # (u_pad_o_* -- the binary_orrery pad namespace of 2026-11-01 morning -- is gone: the remote is a virtual
+            #  Xbox pad now, merged into u_xb_* below; scope.md "ONE INPUT MAP")
             set_uniform("u_pad_e_tilt", pad_xy(pwidgets, "Plane", pnow))
             set_uniform("u_pad_e_skew", pad_xy(pwidgets, "Skew", pnow))
             # (There is deliberately NO water uniform here: user 2026-10-16 -- the flock with the
@@ -3614,9 +4551,6 @@ def main():
                     xtaps[k] = float(d)
             if xdoc:
                 xb["prev_press"] = dict(xpress)
-            if xtaps:
-                print("xb press: %s" % ", ".join(sorted(xtaps)), file=sys.stderr)
-
             try:                                     # the layer map: the file wins when it exists and parses
                 mm = os.path.getmtime(GAMEPAD_MAP_FILE)
                 if mm != xb["map_m"]:
@@ -3633,16 +4567,69 @@ def main():
                 if xbtn.get(m["lower"]):
                     return 2.0
                 return 1.0 if xbtn.get(m["upper"]) else 0.0
-            set_uniform("u_xb_alive", xb["alive"])
-            set_uniform("u_xb_ls", xb_stick("ls"))
-            set_uniform("u_xb_rs", xb_stick("rs"))
-            set_uniform("u_xb_trig", (float(xd.get("lt", 0.0)), float(xd.get("rt", 0.0))))
-            set_uniform("u_xb_face", tuple(float(xbtn.get(k, 0)) for k in ("a", "b", "x", "y")))
-            set_uniform("u_xb_bump", (float(xbtn.get("lb", 0)), float(xbtn.get("rb", 0))))
+            # ---- THE VIRTUAL XBOX PAD (scope.md 2026-11-01 "ONE INPUT MAP"): a remote whose widgets carry Xbox ids
+            # (xb_ls, xb_rs, xb_lt, xb_rt, xb_lb, xb_rb, xb_view, xb_menu, xb_a/b/x/y -- pads/xbox.json, a shader's own
+            # remote.json) is the same device as the controller: sticks add, held buttons and triggers max, taps add,
+            # alive while either is fresh. One mapping per shader; the EE Backdrop page, the phone remote and the island
+            # pill all end up here.
+            def vb_held(k):
+                return 1.0 if pheld.get("xb_" + k) else 0.0
+
+            def v_stick(key):
+                return pad_xy(pwidgets, "xb_" + key, pnow)
+
+            def merged_stick(key):
+                rx, ry = xb_stick(key)
+                vx, vy = v_stick(key)
+                mx, my = rx + vx, ry + vy
+                n = (mx * mx + my * my) ** 0.5
+                return (mx / n, my / n) if n > 1.0 else (mx, my)
+            v_fresh = any(pnow - float((pwidgets.get(k) or {}).get("t", 0.0)) <= XB_STALE_S
+                          for k in pwidgets if k.startswith("xb_"))
+            xb_alive = 1.0 if (xdoc or v_fresh) else 0.0
+            for k, vk in (("lb", "lb"), ("rb", "rb"), ("view", "view"), ("menu", "menu"), ("a", "a"), ("b", "b"), ("x", "x"), ("y", "y"),
+                          ("ls", "l3"), ("rs", "r3")):                  # the pad's stick clicks are "ls"/"rs" presses
+                n = impulses.get("xb_" + vk, 0.0)
+                if n:
+                    xtaps[k] = xtaps.get(k, 0.0) + n
+            if xtaps:
+                print("xb press: %s" % ", ".join(sorted(xtaps)), file=sys.stderr)
+            # the virtual d-pad is four held buttons (xb_up/down/left/right); the real hat wins when it is off centre
+            rhat = [float(v) for v in (xd.get("hat") or [0, 0])[:2]]
+            vhat = (vb_held("right") - vb_held("left"), vb_held("up") - vb_held("down"))
+            hat = tuple(rhat) if (rhat[0] or rhat[1]) else vhat
+            set_uniform("u_xb_alive", xb_alive)
+            set_uniform("u_xb_ls", merged_stick("ls"))
+            set_uniform("u_xb_rs", merged_stick("rs"))
+            set_uniform("u_xb_trig", (max(float(xd.get("lt", 0.0)), vb_held("lt")), max(float(xd.get("rt", 0.0)), vb_held("rt"))))
+            set_uniform("u_xb_face", tuple(max(float(xbtn.get(k, 0)), vb_held(k)) for k in ("a", "b", "x", "y")))
+            set_uniform("u_xb_bump", (max(float(xbtn.get("lb", 0)), vb_held("lb")), max(float(xbtn.get("rb", 0)), vb_held("rb"))))
             set_uniform("u_xb_tap", (xtaps.get("lb", 0.0), xtaps.get("rb", 0.0),
                                      xtaps.get("view", 0.0), xtaps.get("menu", 0.0)))
             set_uniform("u_xb_layer", (xb_layer("left"), xb_layer("right")))
-            set_uniform("u_xb_hat", tuple(float(v) for v in (xd.get("hat") or [0, 0])[:2]))
+            set_uniform("u_xb_hat", hat)
+            # 2026-11-21 ONE INPUT MAP for sim.py shaders too (user: "2 systems for remotes that need to agree"): the
+            # remotes' virtual xb_* presses were merged into the u_xb_* uniforms only, while sim.py's inputs["xb"] was the
+            # real controller alone -> e.g. lagoon_worms_3d / ringbox ignored the phone remote. Same merge, controller format
+            # (gamepad.json: evdev stick sign +y = down, held "btn", MONOTONIC "press" counters = real + virtual taps).
+            for k, vk in (("lb", "lb"), ("rb", "rb"), ("view", "view"), ("menu", "menu"), ("a", "a"), ("b", "b"),
+                          ("x", "x"), ("y", "y"), ("ls", "l3"), ("rs", "r3")):
+                n = impulses.get("xb_" + vk, 0.0)
+                if n:
+                    xb["vpress"][k] = xb["vpress"].get(k, 0) + int(round(n))
+            if xdoc or v_fresh:
+                mls, mrs = merged_stick("ls"), merged_stick("rs")
+                vbtn = {k: max(int(xbtn.get(k, 0)), int(vb_held(k))) for k in ("a", "b", "x", "y", "lb", "rb", "view", "menu")}
+                vbtn.update({k: int(xbtn.get(k, 0)) for k in xbtn if k not in vbtn})
+                xd_sim = dict(xd)
+                xd_sim.update({
+                    "ls": [mls[0], mls[1] / XB_STICK_Y_UP], "rs": [mrs[0], mrs[1] / XB_STICK_Y_UP],
+                    "lt": max(float(xd.get("lt", 0.0)), vb_held("lt")), "rt": max(float(xd.get("rt", 0.0)), vb_held("rt")),
+                    "hat": [hat[0], hat[1]], "btn": vbtn,
+                    "press": {k: int(xpress.get(k, 0)) + xb["vpress"].get(k, 0) for k in set(xpress) | set(xb["vpress"])},
+                    "virtual": bool(v_fresh)})
+            else:
+                xd_sim = {}
             # ---- GENERIC SPARE CONTROLS (the "general" pad, 2026-10-15) ----------------------
             # DroidPad's remaining widget classes, published AS THEMSELVES, so any shader can use
             # them without this file pretending to know what they mean. Same contract as the rest
@@ -3973,10 +4960,27 @@ def main():
             # ends up in the same place -- canvas_fbo holding this frame's
             # Image pass output -- so everything below is identical either
             # way.
+            # SONG LAYER (SONG_INPUT_SPEC.md, 2026-11-19): song_* uniforms / textures and the E.1 aliases, pushed
+            # only to programs that declare them -- a shader without such names never gets here past one check.
+            if song_rt.active or song_rt.alias_plans:
+                _ts = time.monotonic()
+                try:
+                    song_rt.frame(frame_start, stem_scalars,
+                                  float(last_frame.get("rms", 0.0)) if last_frame is not None else 0.0,
+                                  (np.nan_to_num(np.asarray(last_frame["bands"], dtype="f4"))
+                                   if last_frame is not None else None),
+                                  stems_arr,
+                                  audio_live=(delayed is not None and
+                                              frame_start - float(delayed.get("timestamp", -1e9)) < 3.0))
+                except Exception as e:        # never take the render loop down
+                    print(f"song layer: {e}", file=sys.stderr)
+                seg_add("song", (time.monotonic() - _ts) * 1000.0)
             render_start = time.monotonic()
+            savestate_tick(mp, savestate, pad.get("press"))
             if mp is not None:
                 if mp.get("compute") is not None:
                     mp["compute"].inputs = {"boop": hand["boop"], "boop_xy": hand["xy"], "reset": hand["reset"],
+                                            "savestate_hud": savestate_hud(savestate),   # SAVE STATES remote pick line
                                             "canvas": (float(CANVAS_W), float(CANVAS_H)),
                                             # pad flight + reticle: the SAME numbers the image pass
                                             # gets, so a sim that mirrors the camera (brown_dwarf's
@@ -3999,15 +5003,22 @@ def main():
                                             "pad_farm_off": pad.get("farm_off", 0.0),
                                             "pad_sliders": pad.get("sliders", {}),
                                             "pad_joy": pad.get("joy", {}),          # raw sticks by id (2026-10-23)
-                                            "xb": (xd if xdoc else {}),             # the Xbox controller (2026-10-23): gamepad.json as is, {} when gone
+                                            "xb": xd_sim,             # the Xbox controller (2026-10-23): gamepad.json as is, {} when gone
                                             "pad_dpad": pad.get("dclicks", {}),     # dpad clicks this frame
+                                            "pad_press": pad.get("press", {}),      # every button press this frame, by id (2026-10-26)
                                             "pad_mode": pad["mode_fire"],
                                             "pad_speed": pad["speed"],
                                             # THE MOUSE MODES: (mode, x, y, button held, meteor clicks, meteor x, y)
                                             "mouse": pad.get("mouse", (0.0,) * 7),
+                                            # 2026-11-21 FREE GRAB: the plain mouse on the backdrop (backdrop_ptr)
+                                            "ptr": backdrop_ptr(),
                                             # THE AUDIO SCALARS (u_kick, u_ms_*: the dict the shaders get), read-only, for
                                             # CPU-side music reactions (2026-10-19, dwarf_box's chase: the swarm's hawk dash)
-                                            "audio": audio_state[0][2]}
+                                            "audio": audio_state[0][2],
+                                            # THE SONG (2026-11-14, director/RHYTHM_SPEC.md A): the recognised song's analysis
+                                            # file + position as heard, so a sim can read its hits / downbeats; None = live audio
+                                            "song": ((music.song.path, float(audio_state[0][2].get("u_ms_song_pos", -1.0)))
+                                                     if music.song else None)}
                     _ts = time.monotonic()
                     mp["compute"].step(dt, elapsed)
                     seg_add("sim", (time.monotonic() - _ts) * 1000.0)
@@ -4021,8 +5032,17 @@ def main():
                     mp["image_prog"]["u_view_fov"].value = 1.0
                 except KeyError:
                     pass
-                render_multipass(ctx, mp, canvas_fbo, audio_channel_tex)
-                render_windows(ctx, mp, presenters, win_state, audio_channel_tex)
+                if GPU_TIMING:
+                    # finish-bracketed wall clock = true GPU time of each section (serialises the pipeline;
+                    # diagnostic only)
+                    ctx.finish(); _t = time.monotonic()
+                    render_multipass(ctx, mp, canvas_fbo, audio_channel_tex)
+                    ctx.finish(); seg_add("gpu_canvas", (time.monotonic() - _t) * 1000.0); _t = time.monotonic()
+                    render_windows(ctx, mp, presenters, win_state, audio_channel_tex)
+                    ctx.finish(); seg_add("gpu_views", (time.monotonic() - _t) * 1000.0)
+                else:
+                    render_multipass(ctx, mp, canvas_fbo, audio_channel_tex)
+                    render_windows(ctx, mp, presenters, win_state, audio_channel_tex)
                 if mp["manifest"].get("persist") and elapsed - persist_last["t"] > PERSIST_SECONDS:
                     persist_last["t"] = elapsed
                     try:
@@ -4074,13 +5094,21 @@ def main():
                 p["prog"]["src_tex"].value = 0
                 p["prog"]["uv_offset"].value = uv_off
                 p["prog"]["uv_scale"].value = uv_scl
-                p["prog"]["uv_rot"].value = uv_rot
+                p["prog"]["uv_rot"].value = (2.0 if (uv_rot and turn_reverse(p["spec"])) else float(uv_rot))
                 p["prog"]["tap"].value = (0.25 * uv_scl[0] / p["spec"]["w"],
                                           0.25 * uv_scl[1] / p["spec"]["h"])
                 p["ctx"].clear(0.0, 0.0, 0.0, 1.0)
-                p["vao"].render(moderngl.TRIANGLE_STRIP)
-                _ts = time.monotonic()
-                glfw.swap_buffers(p["window"])
+                if GPU_TIMING:
+                    p["ctx"].finish(); _t = time.monotonic()
+                    p["vao"].render(moderngl.TRIANGLE_STRIP)
+                    _ts = time.monotonic()
+                    glfw.swap_buffers(p["window"])
+                    p["ctx"].finish()
+                    seg_add("gpu_blitswap_phone" if pi == 0 else "gpu_blitswap_dells", (time.monotonic() - _t) * 1000.0)
+                else:
+                    p["vao"].render(moderngl.TRIANGLE_STRIP)
+                    _ts = time.monotonic()
+                    glfw.swap_buffers(p["window"])
                 seg_add("swap_phone" if pi == 0 else "swap_dells", (time.monotonic() - _ts) * 1000.0)
             t5 = time.monotonic()
             seg_add("poll", (t1 - t0) * 1000.0); seg_add("layout", (t2 - t1) * 1000.0)
@@ -4145,6 +5173,10 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        try:
+            savestate_autosave(mp, savestate, "renderer exit")   # SAVE STATES: the live world, before GL goes
+        except Exception as e:
+            print(f"savestate: exit autosave failed: {e}", file=sys.stderr)
         reader.close()
         if audio_reader is not None:
             audio_reader.close()

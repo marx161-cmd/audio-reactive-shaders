@@ -1,0 +1,42 @@
+{
+  "canvas": [
+    1280,
+    2856
+  ],
+  "buffers": [
+    "A"
+  ],
+  "wiring": {
+    "A": {
+      "0": {
+        "type": "self"
+      }
+    },
+    "Image": {
+      "0": {
+        "type": "buffer",
+        "id": "A"
+      }
+    }
+  },
+  "static_textures": {
+    "u_sunmap": "textures/pulsar_orrery/dwarf.npy",
+    "u_chromomap": "textures/pulsar_orrery/chromo.npy",
+    "u_giantmap": "textures/pulsar_orrery/giant.npy",
+    "u_rockmap": "textures/pulsar_orrery/rock.npy",
+    "u_ringprof": "textures/pulsar_orrery/ringprof.npy",
+    "u_skymap": "textures/pulsar_orrery/skymap.npy",
+    "u_atlasA": "textures/binary_orrery/atlas_albedo.npy",
+    "u_atlasX": "textures/binary_orrery/atlas_aux.npy"
+  },
+  "static_texture_filters": {
+    "u_sunmap": "linear_mip",
+    "u_chromomap": "linear_mip",
+    "u_giantmap": "linear_mip",
+    "u_rockmap": "linear_mip",
+    "u_skymap": "linear_mip",
+    "u_atlasA": "linear_mip",
+    "u_atlasX": "linear_mip"
+  },
+  "fps": 60
+}

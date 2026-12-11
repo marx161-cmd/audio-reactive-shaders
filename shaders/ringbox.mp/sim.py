@@ -14,9 +14,11 @@ Everything that moves anything is in the LEDGER in scope.md, and nowhere else. I
 STEP 2 (scope.md 2026-10-21 STEP 2 PLAN): two ships as one team push disturbed moons back toward their home orbits with
 lasers and nukes. Every push is ABLATION: the moon loses mass J / V_EJ and that mass becomes ejecta grains (GPU pool).
 """
+import json
 import math
 import os
 import sys
+import time
 import importlib
 from collections import deque
 
@@ -30,7 +32,28 @@ except ImportError:
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "_lib"))
 import hand
+import kepler
 importlib.reload(hand)
+importlib.reload(kepler)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ringbrain
+importlib.reload(ringbrain)
+import losslog
+importlib.reload(losslog)
+import gravskin
+importlib.reload(gravskin)
+
+import gc as _gc
+_GC_T = {}
+GC_FREEZE_S = 120.0
+_gc.callbacks[:] = [c for c in _gc.callbacks if getattr(c, "__name__", "") != "_gc_probe"]
+
+class _NS:
+    """A live view of this module's globals for ringbrain (the renderer loads sim.py without sys.modules)."""
+    def __init__(self, g):
+        self.__dict__ = g
+
+_SELF = _NS(globals())
 
 def _cross(a, b):
     """3-vector cross product without numpy's generic overhead (np.cross was 60 % of a ship job's CPU, 2026-10-23)."""
@@ -38,10 +61,16 @@ def _cross(a, b):
 
 SIM_RATE = 0.6
 DT_MAX = 0.05
+SPEED_LADDER = (0.1, 0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 5.0)
+SIM_SPEED = 1.0
+SPEED_MAX = 5.0
 STAR_R = 0.22
 R_IN, R_OUT = 1.0, 2.4
 BOX_W = 3.0 * R_OUT
 WALL_E = 0.85
+R_EXIT = BOX_W
+RECENTER_EVERY = 1.0
+HERD_ON = False
 PAIR = ("A", "B")
 PAIR_A = 1.45
 _mA, _mB = 2.0e-4, 5.0e-4
@@ -57,7 +86,34 @@ HEAT_C = 0.02
 COOL_TAU = 20.0
 STAR_LUM = 1.0
 STAR_CYCLE = 180.0
-STAR_MODES = ("white/blue", "orange", "red")
+SKIN_FILE = os.path.expanduser("~/.cache/shader-backdrop/ringbox_skin.txt")
+
+def _load_skin():
+    try:
+        return max(0, min(len(STAR_MODES) - 1, int(open(SKIN_FILE).read().strip())))
+    except (OSError, ValueError):
+        return 0
+
+def _save_skin(k):
+    try:
+        os.makedirs(os.path.dirname(SKIN_FILE), exist_ok=True)
+        with open(SKIN_FILE + ".tmp", "w") as fh:
+            fh.write(str(int(k)))
+        os.replace(SKIN_FILE + ".tmp", SKIN_FILE)
+    except OSError:
+        pass
+
+ORIGIN_TAGS = True
+TAG_OF = {"A": 1, "B": 2, "C": 3}
+
+def _tag(nm):
+    """1..3 = moons A B C, 4 = the feed moon (or any other moon), 5 = the star's own plasma."""
+    if nm == "star":
+        return 5
+    return TAG_OF.get(nm, 4)
+
+STAR_TAP_COLOUR = False
+STAR_MODES = ("white/blue", "orange", "red", "phone", "laser", "radar", "gravity", "loud")
 FLARE_FIRST = 8.0
 FLARE_GAP = 26.0
 FLARE_SIM = 4.5
@@ -83,10 +139,32 @@ RIDE_BACK, RIDE_UP, RIDE_AHEAD = 0.30, 0.07, 0.6
 RIDE_FOV = 0.55
 RIDE_TAU = 0.25
 _RIDE = dict(ro=None, at=None, dir=None)
+LOUD_HEAD_TAU = 1.5
+RIDEP_W = 5.0
+_RIDEP = dict(fw=None, up=None, vf=None, vu=None)
 RIDE_MODES = {2: "ship0", 3: "ship1", 4: "C"}
+SUNCAM_SHIP, SUNCAM_BACK, SUNCAM_UP = "ship1", 0.30, 0.10
 FREE_MOVE, FREE_LOOK, FREE_DEAD, FREE_STEP = 2.5, 0.9, 0.10, 0.25
 STICK_MOVE, STICK_LOOK = "joystick", "joystick2"
-CAM_PRESETS = ("normal", "portrait", "RIDE ship A", "RIDE ship B", "SIT on C")
+CAM_PRESETS = ("normal", "portrait", "RIDE ship A", "RIDE ship B", "SIT on C", "COCKPIT")
+
+def _is_moon(w, nm):
+    return nm is not None and nm in w["ids"] and kind(nm) == "moon"
+
+def mass_target(nm):
+    """2026-10-24: a slot's DESIGN mass (MOONS); a refilled / swollen moon is trimmed back to it."""
+    return {m[0]: m[2] for m in MOONS}.get(nm)
+
+def cam_list(w):
+    """2026-10-24: the dpad's camera cycle -> [(label, ride target or None)]: normal, portrait, ship A, ship B, every
+    live moon, the sun cam. A ride target is a body name, or "sun" for the sun cam."""
+    out = [("normal", None), ("portrait", None), ("RIDE ship A", "ship0"), ("RIDE ship B", "ship1")]
+    ids = w["ids"] if w.get("sim") is not None else []
+    out += [(f"SIT on {nm}", nm) for nm in ids if kind(nm) == "moon"]
+    out.append(("SUN through ship B", "sun"))
+    out.append(("COCKPIT", "cockpit"))
+    out.append(("RIDE", "pilot"))
+    return out
 _FREE = dict(ro=None, yaw=0.0, pitch=0.0)
 
 def _dz(v):
@@ -112,7 +190,951 @@ def free_basis():
     return fw, rt, _cross(rt, fw)
 
 def cam_fov():
-    return RIDE_FOV if CAM_MODE in ("ride", "free") else CAM_FOV
+    return COCKPIT_FOV if CAM_MODE in ("cockpit", "pilot") else RIDE_FOV if CAM_MODE in ("ride", "free") else CAM_FOV
+
+PLAYER = "shipP"
+PLAYER_A = 1.5
+PLAYER_A_VERT = 0.9
+PLAYER_BOOST = (3.0, 1.2, 3.0)
+PLAYER_ROT_ACC = 2.0
+PLAYER_ROT_MAX = 4.0
+PLAYER_WING = (0.022, 0.012, 0.02)
+PLAYER_LASER_RANGE = 3.0
+WAKE_R, WAKE_A = 0.012, 0.8
+COCKPIT_FOV = 0.60
+HUD_FILE = os.path.expanduser("~/.cache/shader-backdrop/ringbox_hud.txt")
+HUD_CORNER = (0.0, 0.0)
+HUD_PAD = None
+HUD_SIZE = 0.10
+HUD_EXTENT = 3.3
+HUD_EVERY = 0.25
+HUD_NAMES = dict(normal="NORMAL", star_sling="STAR SLING", star_farm="REFILL",
+                 rosette="ROSETTE", weave="WEAVE", free="FREE", dual_ring="DUAL RING", polar_ring="POLAR RING",
+                 **{"return": "RETURN"})
+_SAVE_HUD = {"text": None}
+_HUD = dict(on=None, t=-1e9, u={}, pos=None, drag=None,
+            menu=None, slots=[], cam=None, cam_cur=None, ring_src=None)
+HUD_RING_NB = 8
+HUD_RING_FLAT = 0.9
+HUD_RING_POLAR = 0.5
+HUD_RING_DEAD = math.radians(10.0)
+HUD_RING_ON = 0.03
+HUD_MENU_ROWS = 12
+HUD_MENU_COLS = 16
+HUD_MENU_ROW = 0.015
+HUD_MENU_TOP = None
+HUD_MENU_MODES = ("normal", "star_sling", "rosette", "weave", "dual_ring", "polar_ring", "free")
+HUD_MENU_CAMS = None
+
+def hud_on():
+    if _HUD["on"] is None:
+        try:
+            f = open(HUD_FILE).read().split()
+            _HUD["on"] = bool(f) and f[0] == "1"
+            if len(f) >= 3:
+                _HUD["pos"] = (float(f[1]), float(f[2]))
+        except (OSError, ValueError):
+            _HUD["on"] = False
+    return _HUD["on"]
+
+def _hud_write():
+    try:
+        os.makedirs(os.path.dirname(HUD_FILE), exist_ok=True)
+        with open(HUD_FILE, "w") as fh:
+            fh.write(("1" if _HUD["on"] else "0") + ("" if _HUD["pos"] is None else
+                     f" {_HUD['pos'][0]:.0f} {_HUD['pos'][1]:.0f}") + "\n")
+    except OSError:
+        pass
+
+HUD_SIZE_FREE = 0.20
+
+def _hud_rect(canvas, big=False):
+    """(x0, y0, W, H) of the HUD block in canvas px -- the same layout maths as minimap_hud.glsl."""
+    cw, ch = float(canvas[0]), float(canvas[1])
+    S = (HUD_SIZE_FREE if big else HUD_SIZE) * min(cw, ch)
+    W = 2.0 * S + 0.04 * S
+    H = S + 0.04 * S + 28.0 * W / 120.0
+    if big:
+        if _HUD["menu"] is not None:
+            top = HUD_MENU_TOP if HUD_MENU_TOP is not None else 0.5 * (ch - 0.5625 * ch) + 20.0
+            return 0.5 * (cw - W), ch - top - (FREE_CHIP_H + 1.0) * W / 120.0 - H, W, H
+        return 0.5 * (cw - W), 0.5 * (ch - H), W, H
+    if _HUD["pos"] is not None:
+        return _HUD["pos"][0], _HUD["pos"][1], W, H
+    px, py = _hud_pad(canvas)
+    x0 = cw - px - W if HUD_CORNER[0] > 0.5 else px
+    y0 = ch - py - H if HUD_CORNER[1] > 0.5 else py
+    return x0, y0, W, H
+
+def hud_drag(w, xy, held, canvas):
+    """MOUSE GRAB on the HUD (2026-10-26, user): a press inside the block picks it up, it follows the cursor, release =
+    saved. True while the HUD has the mouse (the grab of moons / the ring plow then stays out of it)."""
+    d = _HUD["drag"]
+    if not hud_on():
+        _HUD["drag"] = None
+        return False
+    x0, y0, W, H = _hud_rect(canvas)
+    if held and d is None:
+        if x0 <= xy[0] <= x0 + W and y0 <= xy[1] <= y0 + H:
+            _HUD["drag"] = (xy[0] - x0, xy[1] - y0)
+            return True
+        _HUD["drag"] = False
+        return False
+    if held and d:
+        cw, ch = float(canvas[0]), float(canvas[1])
+        _HUD["pos"] = (min(max(xy[0] - d[0], 0.0), cw - W), min(max(xy[1] - d[1], 0.0), ch - H))
+        return True
+    if not held and d is not None:
+        _HUD["drag"] = None
+        if d:
+            _hud_write()
+            w["log"].append(f"HUD moved to ({_HUD['pos'][0]:.0f}, {_HUD['pos'][1]:.0f}) px")
+            return True
+    return False
+
+def hud_toggle(w):
+    _HUD["on"] = not hud_on()
+    _HUD["t"] = -1e9
+    _HUD["menu"] = None
+    _hud_write()
+    w["log"].append(f"HUD {'on' if _HUD['on'] else 'off'}")
+
+def free_map_small(w, why):
+    """2026-11-22 FREE MAP BACK (user: "I just need a way"): FREE's big map -> the small one, the goals stay held:
+    free_map off, the menu closed, the HUD on (the small map IS the HUD; MAP MENU's HUD OFF may have left it off)."""
+    w["free_map"] = False
+    _HUD["menu"] = None
+    if not hud_on():
+        _HUD["on"] = True
+        _hud_write()
+    _HUD["t"] = -1e9
+    w["log"].append(f"FREE: map small ({why}) -- goals still held")
+
+def hud_button(w):
+    """The HUD button (phone notification, desktop remote / pad "HUD"): FREE with its big map open -> the small map (the
+    pre-menu "HUD = map open / closed", 2026-11-22: the HUD stays on); otherwise the HUD on / off. True = shrunk."""
+    if w.get("sim") is not None and w.get("mode") == MODE_FREE and w.get("free_map", True):
+        free_map_small(w, "HUD button")
+        return True
+    hud_toggle(w)
+    return False
+
+def _hud_text(w):
+    """Three 20-char lines: mode + lock / phase; ring + the brain's job (or the phone's pending pick); moon masses."""
+    md = w.get("mode", MODE_NORMAL)
+    if md == MODE_FREE:
+        return _free_hud_text(w)
+    l1 = HUD_NAMES.get(md, str(md).upper())
+    f = w.get("form") or {}
+    if md in TRACK_MODES and f.get("lock"):
+        l1 += " LOCK"
+    elif md in STAR_KINDS:
+        st0 = w.get("star") or {}
+        l1 += " " + str(st0.get("stage") if md in DUAL_KINDS and st0.get("phase") == "hold" and st0.get("stage")
+                        else st0.get("phase", "")).upper()
+    elif md == MODE_ROSETTE and (w.get("rosette") or {}).get("phase") == "lock":
+        l1 += " LOCK"
+    if w.get("mode_trim"):
+        l1 += " TRIM"
+    if SIM_SPEED != 1.0:
+        l1 = l1[:14] + f" {SIM_SPEED:g}X".replace("0.", ".")
+    bj = w.get("brain_job")
+    tm = w["team"]
+    if w.get("hud_pick"):
+        job = "PICK " + HUD_NAMES.get(w["hud_pick"], str(w["hud_pick"]).upper())
+    elif ringbrain.active():
+        job = "AI " + ("RULES" if bj is None else (bj[0] + (" " + bj[1] if bj[1] else "")).upper())
+    else:
+        job = ("TEAM " + str(tm.get("mode") or "").upper() + " " + str(tm["target"])) if tm.get("target") else "TEAM IDLE"
+    if _SAVE_HUD.get("text"):
+        l2 = str(_SAVE_HUD["text"])[:20]
+    elif md in DUAL_KINDS and not w.get("hud_pick"):
+        rf = float(w.get('ring_frac', 1.0))
+        l2 = (f"RING {100.0 * rf:.0f}% "
+              + (f"POLAR{'-' if w.get('polar_sense') == -1 else '+'} "
+                 f"{100.0 * float(w.get('ring_polar_dom', 0.0)) / max(rf, 1e-6):.0f}%" if md == MODE_POLAR else
+                 f"RETRO {100.0 * float(w.get('ring_retro', 0.0)) / max(rf, 1e-6):.0f}%"))
+    else:
+        l2 = f"RING {100.0 * float(w.get('ring_frac', 1.0)):.0f}% {job}"
+    ms = []
+    for m in MOONS:
+        nm = m[0]
+        if nm in w["ids"] and m[2]:
+            ms.append(f"{nm}{_pp(w, nm).m / m[2] * 100.0:4.0f}")
+        else:
+            ms.append(f"{nm}   -")
+    return [l1, l2, " ".join(ms)]
+
+def _hud_goals(w):
+    """Goal orbit per slot A/B/C as (a P, e), (b Q, on): the formation's conic, else the slot's target circle."""
+    out = []
+    md = w.get("mode", MODE_NORMAL)
+    try:
+        sheet = ringbrain.goal_sheet(_SELF, w)["slots"] if w["sim"] is not None else {}
+    except Exception:
+        sheet = {}
+    for nm in ("A", "B", "C"):
+        g = None
+        if nm in w["ids"]:
+            if md in TRACK_MODES:
+                g = _form_goal(w, nm)[0]
+            if g is None and sheet.get(nm, {}).get("a") and not (md in STAR_KINDS and nm == "C"):
+                g = (float(sheet[nm]["a"]), 0.0, 0.0, 0.0, 0.0)
+            if g is None and md in STAR_KINDS and nm == "C":
+                sg = _hud_star_goal(w)
+                if sg is not None:
+                    a, n_pl = sg
+                    p, q = (_plane_basis(n_pl) if n_pl is not None else
+                            (np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0])))
+                    out.append(((float(p[0] * a), float(p[1] * a), float(p[2] * a), 0.0),
+                                (float(q[0] * a), float(q[1] * a), float(q[2] * a), 1.0)))
+                    continue
+        if g is None:
+            out.append(((0.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 0.0)))
+            continue
+        p, q, _ = _form_frame(g)
+        a, e = float(g[0]), float(g[1])
+        aP, bQ = p * a, q * (a * math.sqrt(max(1.0 - e * e, 0.0)))
+        out.append(((float(aP[0]), float(aP[1]), float(aP[2]), e), (float(bQ[0]), float(bQ[1]), float(bQ[2]), 1.0)))
+    return out
+
+def _hud_star_goal(w):
+    """2026-11-21 (scope.md MINIMAP REAL RING): C's goal conic in STAR_KINDS = the orbit the star hold flies it to -- why the
+    sheet's circle was skipped there: C is slung (brake / plunge: falling to the star, no goal conic) and then held
+    RETROGRADE / POLAR, not on the sheet's prograde slot circle. CATCH / HOLD: a circle of the hold's size (the DUAL lane
+    it is changing to (xfer), else a_hold / STAR_HOLD_A; a prograde exit catch goes home) in C's plane (_plane_n: the
+    polar plane once the swing set it, else the ring plane). (a, plane normal or None), or None (no goal conic)."""
+    st = w.get("star") or {}
+    if st.get("phase") not in ("catch", "hold"):
+        return None
+    sense = float(st.get("sense", -1.0))
+    xf = st.get("xfer") if st.get("dual") else None
+    if xf is not None:
+        a = float(xf)
+    else:
+        a = float((st.get("a_hold") or STAR_HOLD_A) if sense < 0.0 else w["home"].get("C", 2.55))
+    return a, _plane_n(w, st.get("moon", "C"))
+
+def hud_ring_src(rc, d, n):
+    """The ring's binned profile for the map (REAL RING): bin centres rc, density d (x a fresh ring), the bins' plane
+    normals n = (n_x row, n_y row, n_z row). Desktop: pack_update; phone: the brain (packd rows 2, 4, 5, 6)."""
+    _HUD["ring_src"] = ([float(x) for x in rc], [float(x) for x in d], [[float(x) for x in row] for row in n])
+
+def _hud_ring(w):
+    """[((n_x, n_y, n_z, on), [HUD_RING_NB densities])] for ring 0 (equatorial) and ring 1 (polar). A bin's plane n is the
+    MIX of the rings crossing it (the polar ring's lanes 2.05-2.25 lie inside the prograde ring): the equatorial plane n_eq
+    = the weighted mean of the clearly flat bins (|n.z| >= HUD_RING_FLAT), then per bin its tilt theta from n_eq splits
+    the density (polar share = sin t / (sin t + cos t) of t = theta past HUD_RING_DEAD, rescaled to 0..90 deg: unit
+    angular momenta add up as a n_eq + b n_pol, a / b = cos / sin) and the part of n perpendicular to n_eq is the polar
+    ring's plane. Plain loops (the Rust core repeats them line for line). No profile yet: the flat band R_IN..R_OUT at
+    the ring gauge, no polar ring."""
+    nb = HUD_RING_NB
+    b0, b1 = RING_BAND
+    src = _HUD["ring_src"]
+    if src is None:
+        rf = float(w.get("ring_frac", 1.0))
+        dd = []
+        for k in range(nb):
+            r = b0 + (k + 0.5) * (b1 - b0) / nb
+            dd.append(rf if R_IN <= r <= R_OUT else 0.0)
+        return [((0.0, 0.0, 1.0, 1.0), dd), ((0.0, 0.0, 1.0, 0.0), [0.0] * nb)]
+    rc, d, n = src
+    m = len(rc)
+    ex = ey = 0.0
+    ez = 0.0
+    for flat in (HUD_RING_FLAT, HUD_RING_POLAR):
+        for i in range(m):
+            if d[i] > 0.0 and abs(n[2][i]) >= flat:
+                s = d[i] * rc[i] if n[2][i] >= 0.0 else -d[i] * rc[i]
+                ex += s * n[0][i]
+                ey += s * n[1][i]
+                ez += s * n[2][i]
+        if ex * ex + ey * ey + ez * ez > 0.0:
+            break
+    L = math.sqrt(ex * ex + ey * ey + ez * ez)
+    if L <= 0.0:
+        ex, ey, ez, L = 0.0, 0.0, 1.0, 1.0
+    ex, ey, ez = ex / L, ey / L, ez / L
+    de, dp, cnt = [0.0] * nb, [0.0] * nb, [0] * nb
+    qs = []
+    for i in range(m):
+        c = abs(n[0][i] * ex + n[1][i] * ey + n[2][i] * ez)
+        sg = 1.0 if n[0][i] * ex + n[1][i] * ey + n[2][i] * ez >= 0.0 else -1.0
+        qx, qy, qz = n[0][i] - sg * c * ex, n[1][i] - sg * c * ey, n[2][i] - sg * c * ez
+        sq = math.sqrt(qx * qx + qy * qy + qz * qz)
+        th = max(0.0, math.atan2(sq, c) - HUD_RING_DEAD) * (0.5 * math.pi) / (0.5 * math.pi - HUD_RING_DEAD)
+        f = math.sin(th) / (math.sin(th) + math.cos(th))
+        j = i * nb // m
+        cnt[j] += 1
+        de[j] += d[i] * (1.0 - f)
+        dp[j] += d[i] * f
+        if d[i] > 0.0 and f > 0.0 and sq > 1e-9:
+            qs.append((d[i] * rc[i] * f, qx / sq, qy / sq, qz / sq))
+    de = [de[j] / max(cnt[j], 1) for j in range(nb)]
+    dp = [dp[j] / max(cnt[j], 1) for j in range(nb)]
+    out = [((ex, ey, ez, 1.0), de)]
+    px = py = pz = 0.0
+    if qs:
+        ref = qs[0]
+        for q in qs:
+            if q[0] > ref[0]:
+                ref = q
+        for q in qs:
+            s = q[0] if q[1] * ref[1] + q[2] * ref[2] + q[3] * ref[3] >= 0.0 else -q[0]
+            px += s * q[1]
+            py += s * q[2]
+            pz += s * q[3]
+    L = math.sqrt(px * px + py * py + pz * pz)
+    if L <= 0.0:
+        out.append(((0.0, 0.0, 1.0, 0.0), dp))
+    else:
+        out.append(((px / L, py / L, pz / L, 1.0 if max(dp) > HUD_RING_ON else 0.0), dp))
+    return out
+
+def hud_menu_lists(slots=None):
+    """The host's save slots (names, newest first) for the SAVE / LOAD pages."""
+    _HUD["slots"] = [str(s_) for s_ in (slots or [])]
+    _HUD["t"] = -1e9
+
+def _hud_menu_set(menu):
+    _HUD["menu"] = menu
+    _HUD["t"] = -1e9
+
+def _hud_menu_row_text(label, sub):
+    return (label[:HUD_MENU_COLS - 2].ljust(HUD_MENU_COLS - 1) + ">") if sub else label[:HUD_MENU_COLS]
+
+def _hud_menu_rows(w):
+    """The open page's rows [(text, action)]; action None = an inert row."""
+    m = _HUD["menu"] or {}
+    pg = m.get("page", "root")
+    if pg == "root":
+        return [(_hud_menu_row_text("MODE", True), ("page", "mode")), (_hud_menu_row_text("CAMERA", True), ("page", "cam")),
+                (_hud_menu_row_text("SAVE", True), ("page", "save")), (_hud_menu_row_text("LOAD", True), ("page", "load")),
+                ("HUD OFF", ("hud_off", ""))]
+    rows = [("< " + dict(mode="MODE", cam="CAMERA", save="SAVE", load="LOAD").get(pg, ""), ("back", ""))]
+    if pg == "mode":
+        cur = w.get("mode", MODE_NORMAL)
+        for md in HUD_MENU_MODES:
+            rows.append((("> " if md == cur else "  ") + HUD_NAMES.get(md, md.upper()), ("mode", md)))
+    elif pg == "cam":
+        if HUD_MENU_CAMS is not None:
+            labs = [str(c) for c in HUD_MENU_CAMS]
+        else:
+            labs = [c[0] for c in cam_list(w)] if w.get("sim") is not None else []
+        for lb in labs:
+            rows.append((("> " if lb == _HUD["cam_cur"] else "  ") + lb.upper().replace("THROUGH", "VIA"), ("cam", lb)))
+    elif pg == "save":
+        rows.append(("+ NEW SLOT", ("save", "")))
+        for s_ in _HUD["slots"]:
+            rows.append(("  " + s_, ("save", s_)))
+    elif pg == "load":
+        for s_ in _HUD["slots"]:
+            rows.append(("  " + s_, ("load", s_)))
+        if len(rows) == 1:
+            rows.append(("  (NO SLOTS)", None))
+    rows = [(t.upper()[:HUD_MENU_COLS], a) for t, a in rows[:HUD_MENU_ROWS]]
+    k = m.get("sure")
+    if k is not None and k < len(rows) and rows[k][1] is not None:
+        rows[k] = (("SURE " + rows[k][1][1])[:HUD_MENU_COLS].upper(), rows[k][1])
+    return rows
+
+def _hud_menu_list(canvas, n):
+    """(x0, top, row height, W) of the menu's list in canvas px: below the big block, as wide as it."""
+    x0, y0, W, _ = _hud_rect(canvas, True)
+    rh = min(HUD_MENU_ROW * min(float(canvas[0]), float(canvas[1])), 9.0 * W / (6.0 * HUD_MENU_COLS + 2.0))
+    return x0, y0 - 0.5 * W / 120.0, rh, W
+
+def hud_menu_toggle(w):
+    """Open (the root page) / close the menu -- the FREE chip MENU, and a tap on the small map."""
+    if _HUD["menu"] is None:
+        _hud_menu_set(dict(page="root", sure=None))
+        w["log"].append("MAP MENU open")
+    else:
+        _hud_menu_set(None)
+        w["log"].append("MAP MENU closed")
+
+def hud_menu_tap(w, canvas, xy, dry=False):
+    """A tap (phone) / click (desktop) at canvas px xy (y up) -> (taken, action). Closed: a tap on the small map opens the
+    menu (FREE with its big map open: never -- its chip MENU does). Open: a row acts, the map and chip row in FREE stay
+    the editor's (not taken), any other tap closes the menu. FREE (2026-11-22 FREE MAP BACK): with its big map open a tap
+    outside the map, its chips and the list shrinks it to the small map (+ closes the menu), goals held -> ("shrink", "");
+    with its map small a tap on it opens the menu AND the editor's big map again. The world's actions happen here (MODE,
+    HUD OFF, the desktop's camera); ("cam", stop) with HUD_MENU_CAMS set, ("save", slot / "" = a new one) and ("load", slot) are the
+    host's. A SAVE over a slot and a LOAD act on the SECOND tap of their row. dry = only say what a tap would do."""
+    free_big = w.get("mode") == MODE_FREE and w.get("free_map", True)
+    if w.get("sim") is None or not (hud_on() or free_big):
+        if _HUD["menu"] is not None and not dry:
+            _hud_menu_set(None)
+        return False, None
+    x, y = float(xy[0]), float(xy[1])
+    m = _HUD["menu"]
+    if m is None:
+        if free_big:
+            x0, y0, W, H = _hud_rect(canvas, True)
+            if x0 <= x <= x0 + W and y0 <= y <= y0 + H + (FREE_CHIP_H + 1.0) * W / 120.0:
+                return False, None
+            if not dry:
+                free_map_small(w, "tap outside")
+            return True, ("shrink", "")
+        x0, y0, W, H = _hud_rect(canvas)
+        if x0 <= x <= x0 + W and y0 <= y <= y0 + H:
+            if not dry:
+                if w.get("mode") == MODE_FREE:
+                    w["free_map"] = True
+                hud_menu_toggle(w)
+            return True, ("open", "")
+        return False, None
+    rows = _hud_menu_rows(w)
+    lx, top, rh, W = _hud_menu_list(canvas, len(rows))
+    if lx <= x <= lx + W and top - len(rows) * rh <= y <= top:
+        i = min(len(rows) - 1, int((top - y) / rh))
+        if dry:
+            return True, ("row", str(i))
+        return True, _hud_menu_do(w, i, rows[i][1])
+    if free_big:
+        x0, y0, W, H = _hud_rect(canvas, True)
+        if x0 <= x <= x0 + W and y0 <= y <= y0 + H + (FREE_CHIP_H + 1.0) * W / 120.0:
+            return False, None
+        if not dry:
+            hud_menu_toggle(w)
+            free_map_small(w, "tap outside")
+        return True, ("shrink", "")
+    if not dry:
+        hud_menu_toggle(w)
+    return True, ("close", "")
+
+def _hud_menu_do(w, i, act):
+    m = _HUD["menu"]
+    if act is None:
+        return ("none", "")
+    k, arg = act
+    if k == "page":
+        _hud_menu_set(dict(page=arg, sure=None))
+        return act
+    if k == "back":
+        _hud_menu_set(dict(page="root", sure=None))
+        return act
+    if k in ("save", "load") and arg and m.get("sure") != i:
+        _hud_menu_set(dict(m, sure=i))
+        return ("sure", arg)
+    _hud_menu_set(None)
+    if k == "mode":
+        if arg == w.get("mode", MODE_NORMAL):
+            w["log"].append(f"MAP MENU: {HUD_NAMES.get(arg, arg)} is on already")
+        else:
+            w["log"].append(f"MAP MENU: MODE {HUD_NAMES.get(arg, arg)}")
+            if arg == MODE_FREE:
+                w["free_map"] = True
+            mode_press(w, arg)
+    elif k == "cam":
+        w["log"].append(f"MAP MENU: CAMERA {arg}")
+        if HUD_MENU_CAMS is None:
+            _HUD["cam"] = arg
+    elif k == "hud_off":
+        w["log"].append("MAP MENU: HUD OFF")
+        if hud_on():
+            hud_toggle(w)
+        if w.get("mode") == MODE_FREE:
+            w["free_map"] = False
+    else:
+        w["log"].append(f"MAP MENU: {k.upper()} {arg or 'NEW SLOT'}")
+    return act
+
+def _hud_pack_row(text):
+    """One menu row -> 4 floats of 4 chars each (6 bits per char = code - 32; exact in float32)."""
+    t = text.upper()[:HUD_MENU_COLS].ljust(HUD_MENU_COLS)
+    out = []
+    for f in range(HUD_MENU_COLS // 4):
+        v = 0
+        for c in range(4):
+            o = ord(t[4 * f + c])
+            v += ((o - 32) if 32 <= o <= 95 else 0) << (6 * c)
+        out.append(float(v))
+    return tuple(out)
+
+def _hud_pad(canvas):
+    if HUD_PAD is not None:
+        return float(HUD_PAD[0]), float(HUD_PAD[1])
+    cw, ch = float(canvas[0]), float(canvas[1])
+    return max(0.0, 0.5 * (cw - ch * 0.4482)) + 20.0, 40.0
+
+def hud_uniforms(api, w, names, canvas=(2410, 2410)):
+    """Every frame: the HUD switch + geometry (cheap); text + goal orbits every HUD_EVERY s (cached)."""
+    free_big = w.get("mode") == MODE_FREE and w.get("free_map", True)
+    if w["sim"] is None or not (hud_on() or free_big):
+        _HUD["menu"] = None
+    big = free_big or _HUD["menu"] is not None
+    on = (hud_on() or big) and w["sim"] is not None and not HEADLESS
+    x0, y0, _, _ = _hud_rect(canvas, big)
+    api.render_uniform("u_hud", (1.0 if on else 0.0, 0.0, 0.0, float(HUD_SIZE_FREE if big else HUD_SIZE)))
+    api.render_uniform("u_hpad", (float(x0), float(y0), 0.0, 0.0))
+    sel = w.get("free_sel", "AB")
+    api.render_uniform("u_hchip", (1.0 if (on and free_big) else 0.0, float({"A": 0, "B": 1, "C": 2, "AB": 3}.get(sel, 3)),
+                                   1.0 if _free_paired(w) else 0.0, 1.0 if _HUD["menu"] is not None else 0.0))
+    if not on:
+        return
+    now = time.monotonic()
+    if now - _HUD["t"] >= HUD_EVERY or not _HUD["u"]:
+        _HUD["t"] = now
+        u = {}
+        u["u_hring"] = (float(RING_BAND[0]), float(RING_BAND[1]), float(w.get("ring_frac", 1.0)), float(HUD_EXTENT))
+        for k, (nv, dd) in enumerate(_hud_ring(w)):
+            u[f"u_hrn{k}"] = tuple(float(x) for x in nv)
+            u[f"u_hrd{k}a"], u[f"u_hrd{k}b"] = tuple(dd[:4]), tuple(dd[4:8])
+        rows = _hud_menu_rows(w) if _HUD["menu"] is not None else []
+        if rows:
+            lx, top, rh, _ = _hud_menu_list(canvas, len(rows))
+            u["u_hmenu"] = (float(lx), float(top), float(rh), float(len(rows)))
+        else:
+            u["u_hmenu"] = (0.0, 0.0, 0.0, 0.0)
+        for k in range(HUD_MENU_ROWS):
+            u[f"u_ht{15 + k}"] = _hud_pack_row(rows[k][0]) if k < len(rows) else (0.0, 0.0, 0.0, 0.0)
+        ids = ["ABCDEF".find(n) if n else -1 for n in (list(names) + [None] * 4)[:4]]
+        u["u_hmid"] = tuple(float(x) for x in ids)
+        for k, (gp, gq) in enumerate(_hud_goals(w)):
+            u[f"u_hgp{k}"], u[f"u_hgq{k}"] = gp, gq
+        chars = "".join(line.upper()[:20].ljust(20) for line in _hud_text(w))
+        codes = [float(ord(c)) if 32 <= ord(c) <= 95 else 32.0 for c in chars]
+        for k in range(15):
+            u[f"u_ht{k}"] = tuple(codes[4 * k:4 * k + 4])
+        _HUD["u"] = u
+    for nm, val in _HUD["u"].items():
+        api.render_uniform(nm, val)
+
+HUD_KMS = 204.8
+XB_DZ = 0.12
+PLAYER_MODES = ("off", "orbit", "moon", "park")
+PLAYER_MATCH_DV = 0.005
+PLAYER_SPIN_TAU = 0.15
+PLAYER_FORM_R = 0.6
+_PLAYER = dict(fw=np.array([1.0, 0.0, 0.0]), rt=np.array([0.0, -1.0, 0.0]), up=np.array([0.0, 0.0, 1.0]),
+               om=np.zeros(3), beam=None, boost_t=-1e9, boost_until=-1e9, ro=None,
+               mode="off", target=None, prs={}, cant_hold=False, burning=False)
+
+def _rot(v, axis, ang):
+    c, sn = math.cos(ang), math.sin(ang)
+    return v * c + _cross(axis, v) * sn + axis * float(axis @ v) * (1.0 - c)
+
+def _plane_n(w, nm):
+    """The unit normal of the plane moon nm is flown in, or None (the ring plane, old maths)."""
+    pl = w.get("plane")
+    return None if not pl else pl.get(nm)
+
+def _plane_set(w, nm, n):
+    """Fly nm in the plane with normal n (None = back to the equator paths)."""
+    pl = w.setdefault("plane", {})
+    if n is None:
+        pl.pop(nm, None)
+    else:
+        pl[nm] = np.asarray(n, dtype=float)
+
+def _plane_n_mass(w, m_self):
+    """_plane_n by the moon's current mass (orbit_err gets a mass, not a name -- the _is_retro identity trick)."""
+    pl = w.get("plane")
+    if not pl:
+        return None
+    for nm, n in pl.items():
+        if nm in w["ids"] and abs(_pp(w, nm).m - m_self) < 1e-12:
+            return n
+    return None
+
+def _polar_n(w):
+    """2026-11-21 POLAR SENSE: the polar plane's normal in the mode's sense (POLAR_N while none is set)."""
+    return POLAR_N * (-1.0 if w.get("polar_sense") == -1 else 1.0)
+
+def _polar_word(w):
+    """2026-11-21 POLAR SENSE: the log word for the polar ring's sense."""
+    return "RETROGRADE (polar)" if w.get("polar_sense") == -1 else "PROGRADE (polar)"
+
+def _dual_word(w):
+    """2026-11-21 POLAR SENSE: how the DUAL-kind feed / refill moons fly, for the log (DUAL RING: RETROGRADE as before)."""
+    return _polar_word(w) if w.get("mode") == MODE_POLAR else "RETROGRADE"
+
+def _feed_tag(w):
+    """2026-11-21 POLAR SENSE: the log tag of the DUAL-kind feed (DUAL RING: as before)."""
+    return (f"RING FEED (polar{'-' if w.get('polar_sense') == -1 else '+'})" if w.get("mode") == MODE_POLAR
+            else "RING FEED (retro)")
+
+def _polar_src(w, rc, d, nx, ny, nz, sn):
+    """2026-11-21 POLAR SENSE: the ring's binned profile (bin centres rc, density d x a fresh ring, the bins' plane axes
+    n, their flow senses sn = 1 - 2 x the share against n) -> w["polar_prof"] = (rc, polar density PROGRADE, polar
+    density RETROGRADE) per bin and w["polar_split"] = (prograde, retrograde) polar share of the profile's mass (bin
+    weight d x rc = its grains). Desktop: pack_update; phone: the brain (packd rows 2..6). Plain loops (the Rust core
+    repeats them line for line)."""
+    m = len(rc)
+    dp, dq = [0.0] * m, [0.0] * m
+    tot = pro = ret = 0.0
+    for i in range(m):
+        a = float(sn[i]) * float(nz[i])
+        b = float(sn[i]) * (float(nx[i]) * POLAR_N[0] + float(ny[i]) * POLAR_N[1] + float(nz[i]) * POLAR_N[2])
+        den = abs(a) + abs(b)
+        f = abs(b) / den if den > 1e-9 else 0.0
+        wt = max(float(d[i]), 0.0) * float(rc[i])
+        tot += wt
+        if b > 0.0:
+            dp[i] = max(float(d[i]), 0.0) * f
+            pro += wt * f
+        elif b < 0.0:
+            dq[i] = max(float(d[i]), 0.0) * f
+            ret += wt * f
+    w["polar_prof"] = ([float(x) for x in rc], dp, dq)
+    w["polar_split"] = (pro / tot, ret / tot) if tot > 0.0 else (0.0, 0.0)
+
+def _polar_sense_update(w):
+    """2026-11-21 POLAR SENSE: the polar ring's shares (of N_RING0) per sense -> w["ring_polar_pro"] / ["ring_polar_ret"],
+    the mode's sense (hysteresis) and w["ring_polar_dom"] = the share in that sense (the HUD's POLAR %). POLAR RING only."""
+    rf = float(w.get("ring_frac", 1.0))
+    sp = w.get("polar_split") or (0.0, 0.0)
+    pro, ret = rf * float(sp[0]), rf * float(sp[1])
+    w["ring_polar_pro"], w["ring_polar_ret"] = pro, ret
+    cur = w.get("polar_sense")
+    if pro + ret >= POLAR_SENSE_MIN:
+        if cur is None:
+            w["polar_sense"] = 1 if pro >= ret else -1
+            w["log"].append(f"POLAR RING: the polar ring is {_polar_word(w)} (prograde {100.0 * pro:.0f} %, "
+                            f"retrograde {100.0 * ret:.0f} %)")
+        elif (ret if cur == 1 else pro) >= POLAR_SENSE_SWITCH * (pro + ret):
+            w["polar_sense"] = -cur
+            w["log"].append(f"POLAR RING: the other sense dominates now -- the polar ring is {_polar_word(w)} "
+                            f"(prograde {100.0 * pro:.0f} %, retrograde {100.0 * ret:.0f} %); feeds follow it")
+    sg = w.get("polar_sense")
+    w["ring_polar_dom"] = (ret if sg == -1 else pro) if sg is not None else max(pro, ret)
+
+def _plane_basis(n):
+    """(e1, e2) spanning the plane with normal n: e1 = the node axis (x, or the equator's x projected), e2 = n x e1,
+    so a position cos(phi) e1 + sin(phi) e2 with velocity -sin(phi) e1 + cos(phi) e2 circles in the sense of n."""
+    e1 = np.array([1.0, 0.0, 0.0])
+    e1 = e1 - n * float(n @ e1)
+    if float(np.linalg.norm(e1)) < 1e-6:
+        e1 = np.array([0.0, 1.0, 0.0]) - n * float(n @ np.array([0.0, 1.0, 0.0]))
+    e1 /= float(np.linalg.norm(e1))
+    return e1, _cross(n, e1)
+
+def _plane_tangent(n, r):
+    """The circular direction at r in the plane with normal n (n x r-hat; for n = +z the old (-y, x, 0) tangent)."""
+    th = _cross(n, r)
+    return th / max(float(np.linalg.norm(th)), 1e-9)
+
+def _plane_align(n, r, v):
+    """cos of the angle between the orbit normal of (r, v) and n: 1 = in the plane, in its sense."""
+    hv = _cross(r, v)
+    return float(hv @ n) / max(float(np.linalg.norm(hv)), 1e-12)
+
+def player_spawn(w):
+    """Park orbit just outside the AI's, facing along the orbit, ring normal up."""
+    sim = w["sim"]
+    if sim is None or PLAYER in w["ids"]:
+        return
+    st = sim.particles[0]
+    rp = R_PARK + 2.0 * R_PARK_STEP
+    vc = math.sqrt(st.m / rp)
+    sim.add(m=SHIP_M, r=SHIP_R, x=st.x + rp, y=st.y, z=st.z, vx=st.vx, vy=st.vy + vc, vz=st.vz)
+    w["ids"].append(PLAYER)
+    w["ships"][PLAYER] = dict(reload=0.0, laser=False, a=np.zeros(3), beam=None, dead_until=None)
+    _PLAYER.update(fw=np.array([0.0, 1.0, 0.0]), rt=np.array([1.0, 0.0, 0.0]), up=np.array([0.0, 0.0, 1.0]),
+                   om=np.zeros(3), beam=None)
+    _PLAYER["rt"] = _cross(_PLAYER["fw"], _PLAYER["up"])
+    _PLAYER.update(mode="off", target=None, cant_hold=False, burning=False)
+    w["log"].append("PLAYER: your ship is on the park orbit -- flight assist OFF")
+
+def _xbdz(v):
+    return 0.0 if abs(v) < XB_DZ else float(v)
+
+def _xb_edges(s, xb):
+    """2026-11-08 FREE MODE: Xbox buttons pressed since the last frame (press counters) + hat clicks (hat_up/...)."""
+    prs = xb.get("press") or {}
+    old = s.get("xb_free_prev")
+    cur = {k: int(v) for k, v in prs.items()}
+    hat = tuple(int(round(float(x))) for x in (xb.get("hat") or [0, 0])[:2])
+    edges = set()
+    if old is not None:
+        edges = {k for k, c in cur.items() if c != old[0].get(k, c)}
+        if hat != old[1]:
+            if hat[0] > 0: edges.add("hat_right")
+            if hat[0] < 0: edges.add("hat_left")
+            if hat[1] < 0: edges.add("hat_up")
+            if hat[1] > 0: edges.add("hat_down")
+    s["xb_free_prev"] = (cur, hat)
+    return edges
+
+def _player_aim(w, x, fw, kinds=("moon", "star"), rng=None):
+    """What the crosshair (the nose ray) hits first within rng: (distance, name) or (rng, None)."""
+    tbest, hit = PLAYER_LASER_RANGE if rng is None else rng, None
+    for bn, c, r, m, _, _ in bodies(w):
+        if bn == PLAYER or kind(bn) not in kinds:
+            continue
+        oc = x - np.asarray(c)
+        b = float(oc @ fw)
+        disc = b * b - (float(oc @ oc) - r * r)
+        if disc >= 0.0:
+            t = -b - math.sqrt(disc)
+            if 0.0 < t < tbest:
+                tbest, hit = t, bn
+    return tbest, hit
+
+def _player_want(w, x, v):
+    """The velocity the current flight mode wants (world frame), or None. Sets _PLAYER['target'] = None when it is gone."""
+    st = w["sim"].particles[0]
+    sx, sv = np.array(st.xyz), np.array(st.vxyz)
+    md = _PLAYER["mode"]
+    if md == "park":
+        return sv
+    if md == "orbit":
+        r = x - sx
+        rn = max(float(np.linalg.norm(r)), 1e-6)
+        rp = max(math.hypot(float(r[0]), float(r[1])), 1e-6)
+        tang = np.array([-r[1], r[0], 0.0]) / rp
+        return sv + tang * math.sqrt(st.m / rn)
+    if md == "moon":
+        T = _PLAYER["target"]
+        if T is None or T not in w["ids"] or kind(T) != "moon":
+            _PLAYER["target"] = None
+            return None
+        q = _pp(w, T)
+        qx, qv = np.array(q.xyz), np.array(q.vxyz)
+        d = x - qx
+        dn = max(float(np.linalg.norm(d)), 1e-6)
+        a_m = max(float(np.linalg.norm(qx - sx)), 1e-6)
+        hill = a_m * (q.m / (3.0 * st.m)) ** (1.0 / 3.0)
+        if dn < hill and dn > q.r:
+            dp = np.array([d[0], d[1], 0.0]); dpn = max(float(np.linalg.norm(dp)), 1e-6)
+            return qv + np.array([-dp[1], dp[0], 0.0]) / dpn * math.sqrt(q.m / dn)
+        return qv
+    return None
+
+def player_step(w, xb, dt, h, now):
+    """Spin, thrust, lasers for shipP from the Xbox pad (cockpit only). dt = real s, h = sim units."""
+    sim = w["sim"]
+    s = w["ships"].get(PLAYER)
+    if s is None or PLAYER not in w["ids"]:
+        if s is None or (s.get("dead_until") is not None and sim.t >= s["dead_until"]):
+            player_spawn(w)
+        return
+    p = _pp(w, PLAYER)
+    x = np.array(p.xyz)
+    ls, rs = (xb.get("ls") or [0.0, 0.0]), (xb.get("rs") or [0.0, 0.0])
+    btn = xb.get("btn") or {}
+    prs = xb.get("press") or {}
+    edges = set()
+    for k in ("a", "b", "x"):
+        c = int(prs.get(k, 0))
+        if k in _PLAYER["prs"] and c != _PLAYER["prs"][k]:
+            edges.add(k)
+        _PLAYER["prs"][k] = c
+    if "a" in edges:
+        if _PLAYER["mode"] == "orbit":
+            _PLAYER.update(mode="off", target=None)
+            w["log"].append("FLIGHT: star orbit hold OFF")
+        else:
+            _PLAYER.update(mode="orbit", target=None, om=np.zeros(3), cant_hold=False)
+            w["log"].append("FLIGHT: star orbit hold ON -- the circular orbit through wherever you are")
+    if "b" in edges:
+        _, hit = _player_aim(w, x, _PLAYER["fw"], kinds=("moon",), rng=R_EXIT)
+        dh = float(np.linalg.norm(np.array(_pp(w, hit).xyz) - x)) if hit is not None else 0.0
+        if hit is None:
+            w["log"].append("FLIGHT: formation -- no moon in the crosshair")
+        elif dh > PLAYER_FORM_R:
+            w["log"].append(f"FLIGHT: {hit} is too far for formation ({dh:.2f} > {PLAYER_FORM_R}) -- fly closer")
+        elif _PLAYER["mode"] == "moon":
+            _PLAYER.update(mode="off", target=None)
+            w["log"].append("FLIGHT: formation OFF")
+        else:
+            _PLAYER.update(mode="moon", target=hit, om=np.zeros(3), cant_hold=False)
+            w["log"].append(f"FLIGHT: formation with {hit} -- riding along at this offset")
+    if "x" in edges:
+        on = _PLAYER["mode"] != "park"
+        _PLAYER.update(mode="park" if on else "off", target=None, om=np.zeros(3), cant_hold=False)
+        w["log"].append("FLIGHT: park ON (holding still relative to the star)" if on else "FLIGHT: park OFF")
+    acc = np.array([_xbdz(float(ls[1])), -_xbdz(float(rs[0])), _xbdz(float(ls[0]))]) * PLAYER_ROT_ACC
+    om = np.clip(_PLAYER["om"] + acc * dt, -PLAYER_ROT_MAX, PLAYER_ROT_MAX)
+    if _PLAYER["mode"] != "off" and not np.any(acc):
+        om = om * math.exp(-dt / PLAYER_SPIN_TAU)
+    _PLAYER["om"] = om
+    fw, rt, up = _PLAYER["fw"], _PLAYER["rt"], _PLAYER["up"]
+    if om[0]:
+        fw, up = _rot(fw, rt, om[0] * dt), _rot(up, rt, om[0] * dt)
+    if om[1]:
+        fw, rt = _rot(fw, up, om[1] * dt), _rot(rt, up, om[1] * dt)
+    if om[2]:
+        rt, up = _rot(rt, fw, om[2] * dt), _rot(up, fw, om[2] * dt)
+    fw = fw / max(float(np.linalg.norm(fw)), 1e-9)
+    rt = rt - fw * float(rt @ fw); rt = rt / max(float(np.linalg.norm(rt)), 1e-9)
+    up = _cross(rt, fw)
+    _PLAYER.update(fw=fw, rt=rt, up=up)
+    if int(btn.get("lb", 0)) and now - _PLAYER["boost_t"] > PLAYER_BOOST[2]:
+        _PLAYER["boost_t"], _PLAYER["boost_until"] = now, now + PLAYER_BOOST[1]
+    boost = now < _PLAYER["boost_until"]
+    thr = float(xb.get("rt", 0.0)) - float(xb.get("lt", 0.0))
+    if boost:
+        thr = max(thr, 1.0) * PLAYER_BOOST[0]
+    vert = -_xbdz(float(rs[1]))
+    a = fw * (thr * PLAYER_A) + up * (vert * PLAYER_A_VERT)
+    _PLAYER["burning"], _PLAYER["cant_hold"] = False, False
+    want = _player_want(w, x, np.array(p.vxyz)) if _PLAYER["mode"] != "off" else None
+    if _PLAYER["mode"] == "moon" and _PLAYER["target"] is None:
+        _PLAYER["mode"] = "off"
+        w["log"].append("FLIGHT: formation target gone")
+    if want is not None:
+        dv = want - np.array(p.vxyz)
+        dvn = float(np.linalg.norm(dv))
+        if True:
+            cap = PLAYER_A * (PLAYER_BOOST[0] if _PLAYER["mode"] == "orbit" and dvn > 0.05 else 1.0)
+            need = dv / max(h, 1e-9)
+            nn = float(np.linalg.norm(need))
+            hold = need if nn <= cap else need * (cap / nn)
+            _PLAYER["burning"] = _PLAYER["mode"] == "orbit" and dvn > PLAYER_MATCH_DV
+            if _PLAYER["mode"] == "park":
+                rs_ = max(float(np.linalg.norm(x - np.array(w["sim"].particles[0].xyz))), 1e-6)
+                _PLAYER["cant_hold"] = w["sim"].particles[0].m / (rs_ * rs_) > cap
+            elif _PLAYER["mode"] == "moon":
+                _PLAYER["cant_hold"] = nn > cap and dvn > 0.05
+            a = a + hold
+    p.vx += float(a[0]) * h; p.vy += float(a[1]) * h; p.vz += float(a[2]) * h
+    s["a"] = a
+    _PLAYER["beam"] = None
+    s["laser"] = bool(int(btn.get("rb", 0)))
+    if s["laser"]:
+        tbest, hit = _player_aim(w, x, fw)
+        P = x + fw * tbest
+        _PLAYER["beam"] = P
+        if hit is not None and kind(hit) == "moon":
+            e0 = energy(w)
+            for side in (-1.0, 1.0):
+                wing = x + rt * (side * PLAYER_WING[0]) - up * PLAYER_WING[1] + fw * PLAYER_WING[2]
+                d = P - wing
+                laser_push(w, hit, d / max(float(np.linalg.norm(d)), 1e-9) * (F_LASER * h))
+            w["E_ext"] += energy(w) - e0
+            if hit not in w["ids"]:
+                _PLAYER["beam"] = None
+
+def autopilot_step(w, xa, dt, h, now):
+    """2026-11-21 AUTOPILOT (scope.md): outside the manual cockpit the host's virtual pad (inputs["xb_auto"], the same
+    keys as the Xbox pad) flies shipP through player_step. Its press counters are masked (no A / B / X edges, and the
+    real pad's counters are left exactly as they were); a flight hold left on in the cockpit is switched off once."""
+    if _PLAYER["mode"] != "off":
+        _PLAYER.update(mode="off", target=None)
+        w["log"].append("AUTOPILOT: flight hold off -- the pilot flies")
+    prs0 = dict(_PLAYER["prs"])
+    xa = dict(xa)
+    xa["press"] = dict(prs0)
+    player_step(w, xa, dt, h, now)
+    _PLAYER["prs"] = prs0
+
+FLY_V = 0.20
+FLY_TAU = 0.25
+FLY_YAW = 1.6
+FLY_CONE = math.radians(60.0)
+FLY_LOCK_YAW = 3.0
+FLY_Z_TAU = 0.6
+FLY_Z_MAX = 0.6
+_FLY = dict(cmd=np.zeros(2), z=0.0, lock=None, form=False, on=False)
+
+def fly_tap(w, ro, rd):
+    """A tap while flying: lock / formation / unlock (see above)."""
+    k = _pick(w, ro, rd)
+    nm = w["ids"][k] if k is not None else ("star" if _ray_hits_star(w, ro, rd) else None)
+    if nm is not None and nm == _FLY["lock"] and kind(nm) == "moon":
+        _FLY["form"] = not _FLY["form"]
+        w["log"].append(f"FLY: formation with {nm} {'ON' if _FLY['form'] else 'OFF'}")
+    elif nm is not None and nm != PLAYER:
+        _FLY.update(lock=nm, form=False)
+        w["log"].append(f"FLY: locked on {nm}")
+    elif _FLY["lock"] is not None:
+        _FLY.update(lock=None, form=False)
+        w["log"].append("FLY: lock off")
+
+def _yaw(fw, ang):
+    return _rot(fw, np.array([0.0, 0.0, 1.0]), ang)
+
+def player_fly_step(w, fly, dt, h, now):
+    sim = w["sim"]
+    s = w["ships"].get(PLAYER)
+    if s is None or PLAYER not in w["ids"]:
+        if s is None or (s.get("dead_until") is not None and sim.t >= s["dead_until"]):
+            player_spawn(w)
+            _FLY.update(on=False)
+        return
+    p = _pp(w, PLAYER)
+    st = sim.particles[0]
+    x, v = np.array(p.xyz), np.array(p.vxyz)
+    sx, sv = np.array(st.xyz), np.array(st.vxyz)
+    zr = float(x[2] - sx[2])
+    if not _FLY["on"]:
+        _FLY.update(on=True, cmd=np.zeros(2), z=max(-FLY_Z_MAX, min(FLY_Z_MAX, zr)), lock=None, form=False)
+        tos = sx - x; tos[2] = 0.0
+        if float(np.linalg.norm(tos)) > 1e-6:
+            _PLAYER["fw"] = tos / float(np.linalg.norm(tos))
+        w["log"].append("FLY: tilt to move, level = drift with the ring; tap a body = lock")
+    if _FLY["lock"] is not None and (_FLY["lock"] not in w["ids"]):
+        w["log"].append(f"FLY: {_FLY['lock']} is gone -- lock off")
+        _FLY.update(lock=None, form=False)
+    tf, tr = (float(c) for c in (fly.get("tilt") or (0.0, 0.0)))
+    k = 1.0 - math.exp(-dt / FLY_TAU)
+    _FLY["cmd"] = _FLY["cmd"] + (np.array([tf, tr]) - _FLY["cmd"]) * k
+    cf, cr = float(_FLY["cmd"][0]), float(_FLY["cmd"][1])
+    mag = min(1.0, math.hypot(cf, cr))
+    fw = np.array(_PLAYER["fw"], dtype=float); fw[2] = 0.0
+    if float(np.linalg.norm(fw)) < 1e-6:
+        fw = _cross(np.array([0.0, 0.0, 1.0]), x - sx)
+    fw = fw / max(float(np.linalg.norm(fw)), 1e-9)
+    up = np.array([0.0, 0.0, 1.0])
+    rt = _cross(fw, up)
+    if _FLY["lock"] is not None:
+        d = np.array(_pp(w, _FLY["lock"]).xyz) - x; d[2] = 0.0
+        if float(np.linalg.norm(d)) > 1e-6:
+            err = math.atan2(float(_cross(fw, d)[2]), float(fw @ d))
+            fw = _yaw(fw, max(-FLY_LOCK_YAW * dt, min(FLY_LOCK_YAW * dt, err * 4.0 * dt)))
+    elif mag > 0.05:
+        ang = math.atan2(cr, cf)
+        aa = abs(ang)
+        if aa < FLY_CONE:
+            fade = 1.0 - max(0.0, min(1.0, (aa - (2.0 / 3.0) * FLY_CONE) / (FLY_CONE / 3.0))) ** 2
+            fw = _yaw(fw, -FLY_YAW * (ang / FLY_CONE) * fade * mag * dt)
+    fw = fw / max(float(np.linalg.norm(fw)), 1e-9)
+    rt = _cross(fw, up)
+    _PLAYER.update(fw=fw, rt=rt, up=_cross(rt, fw), om=np.zeros(3))
+    _FLY["z"] = max(-FLY_Z_MAX, min(FLY_Z_MAX, _FLY["z"] + float(fly.get("dz", 0.0))))
+    vz = max(-FLY_V, min(FLY_V, (_FLY["z"] - zr) / FLY_Z_TAU))
+    base = None
+    if _FLY["form"] and _FLY["lock"] is not None and kind(_FLY["lock"]) == "moon":
+        _PLAYER.update(mode="moon", target=_FLY["lock"])
+        base = _player_want(w, x, v)
+    if base is None:
+        _PLAYER.update(mode="orbit", target=None)
+        r = x - sx
+        rp = max(math.hypot(float(r[0]), float(r[1])), 1e-6)
+        tang = np.array([-r[1], r[0], 0.0]) / rp
+        base = sv + tang * math.sqrt(st.m / rp)
+    want = base + (fw * cf + rt * cr) * FLY_V
+    want[2] = sv[2] + vz
+    dv = want - v
+    need = dv / max(h, 1e-9)
+    nn = float(np.linalg.norm(need))
+    cap = PLAYER_A * (PLAYER_BOOST[0] if float(np.linalg.norm(dv)) > 0.05 else 1.0)
+    a = need if nn <= cap else need * (cap / nn)
+    _PLAYER["cant_hold"] = nn > cap and float(np.linalg.norm(dv)) > 0.05
+    _PLAYER["burning"] = float(np.linalg.norm(dv)) > PLAYER_MATCH_DV
+    p.vx += float(a[0]) * h; p.vy += float(a[1]) * h; p.vz += float(a[2]) * h
+    s["a"] = a
+    _PLAYER["beam"] = None
+    s["laser"] = bool(fly.get("fire"))
+    if s["laser"]:
+        aim = fw
+        if _FLY["lock"] is not None:
+            d = np.array(_pp(w, _FLY["lock"]).xyz) - x
+            aim = d / max(float(np.linalg.norm(d)), 1e-9)
+        tbest, hit = _player_aim(w, x, aim)
+        P = x + aim * tbest
+        _PLAYER["beam"] = P
+        if hit is not None and kind(hit) == "moon":
+            e0 = energy(w)
+            for side in (-1.0, 1.0):
+                wing = x + rt * (side * PLAYER_WING[0]) - _PLAYER["up"] * PLAYER_WING[1] + fw * PLAYER_WING[2]
+                d = P - wing
+                laser_push(w, hit, d / max(float(np.linalg.norm(d)), 1e-9) * (F_LASER * h))
+            w["E_ext"] += energy(w) - e0
+            if hit not in w["ids"]:
+                _PLAYER["beam"] = None
 
 def _ease(prev, want, dt, tau=RIDE_TAU):
     if prev is None:
@@ -120,9 +1142,19 @@ def _ease(prev, want, dt, tau=RIDE_TAU):
     k = 1.0 - math.exp(-dt / tau)
     return prev + (np.array(want, dtype=float) - prev) * k
 
-def ride_update(w, mode_k, dt):
-    """Per frame: aim the ride cam at the chosen body. Returns False when the target is missing (-> normal cam)."""
-    nm = RIDE_MODES.get(mode_k)
+def ride_update(w, nm, dt):
+    """Per frame: aim the ride cam at the chosen body (or "sun"). Returns False when the target is missing (-> normal)."""
+    if nm == "sun":
+        at0 = _RIDE["at"]
+        if not ride_update(w, SUNCAM_SHIP, dt):
+            return False
+        x = np.array(_pp(w, SUNCAM_SHIP).xyz)
+        sun = np.array(w["sim"].particles[0].xyz)
+        out = x - sun
+        out /= max(float(np.linalg.norm(out)), 1e-9)
+        _RIDE["ro"] = x + out * SUNCAM_BACK + np.array([0.0, 0.0, SUNCAM_UP])
+        _RIDE["at"] = _ease(at0, sun, dt)
+        return True
     if nm is None or w.get("sim") is None or nm not in w["ids"]:
         _RIDE.update(ro=None, at=None, dir=None)
         return False
@@ -149,15 +1181,94 @@ def ride_update(w, mode_k, dt):
     _RIDE["at"] = _ease(_RIDE["at"], at_want, dt)
     return True
 
-GW, GH = 4096, 4096
+GRAINS_FILE = os.path.expanduser("~/.cache/shader-backdrop/ringbox_grains.txt")
+GRAINS_DEFAULT = 7168
+
+def _grains_setting(default):
+    """The pool side from GRAINS_FILE: '51M' = grains, a bare number <= 16384 = side; rounded to the 16-wide workgroup."""
+    try:
+        txt = open(GRAINS_FILE).read().strip().upper().replace(" ", "")
+        n = float(txt[:-1]) * 1e6 if txt.endswith("M") else float(txt)
+        side = n if n <= 16384 else math.sqrt(n)
+        return max(256, min(8192, int(round(side / 16.0)) * 16))
+    except Exception:
+        return default
+
+GW = GH = _grains_setting(GRAINS_DEFAULT)
+HEADLESS = os.environ.get("RINGBOX_HEADLESS") == "1"
+GW = GH = int(os.environ.get("RINGBOX_GW", GW))
 SPLAT_K = 64.0
-SPLAT_K_RING = SPLAT_K * (1024 * 1024) / (GW * GH)
-PR_K = R_OUT ** 2 / (4.0 * 90.0 * 60.0 * SIM_RATE)
+RING_FILL0 = 0.5
+N_RING0 = int(GW * GH * RING_FILL0)
+SPLAT_K_RING = SPLAT_K * (1024 * 1024) / N_RING0
+PR_K = 0.0
 M_RING0 = 1.5e-3
-RING_GRAIN_M = M_RING0 / (GW * GH)
+RING_GRAIN_M = M_RING0 / N_RING0
 RING_PULL = True
 RING_GRID_N, RING_GRID_HALF, RING_GRID_SAMPLE, RING_GRID_EVERY = 48, 3.0, 16, 0.2
 RING_EPS2 = (2.0 * RING_GRID_HALF / RING_GRID_N) ** 2
+CATCH_P = 0.5
+CATCH_VZ = 0.01
+
+def pack_update(s, w):
+    """RING PACKING (2026-11-02): last count frame's radial profile -> push table + viscosity scale for ring.comp."""
+    raw2 = np.frombuffer(s["rad"].read(), dtype=np.uint32).astype(np.float64).reshape(RAD_ROWS, RAD_NB)
+    s["rad"].write(np.zeros(RAD_ROWS * RAD_NB, dtype=np.uint32).tobytes())
+    raw = raw2[0]
+    r0, r1 = RING_BAND
+    edges = np.linspace(r0, r1, RAD_NB + 1)
+    rc = 0.5 * (edges[1:] + edges[:-1])
+    dr = edges[1] - edges[0]
+    sigma0 = N_RING0 / (math.pi * (R_OUT ** 2 - R_IN ** 2))
+    d = raw * CNT_SAMPLE / (math.pi * (edges[1:] ** 2 - edges[:-1] ** 2)) / sigma0
+    d = np.convolve(np.pad(d, 2, mode="edge"), np.array([1, 4, 6, 4, 1]) / 16.0, mode="valid")
+    s["rad_d"] = d if s.get("rad_d") is None else (1.0 - PACK_EMA) * s["rad_d"] + PACK_EMA * d
+    ds = s["rad_d"]
+    c2 = PACK_C ** 2 * np.maximum(ds - 1.0, 0.0) / (PACK_DMAX - 1.0)
+    a = np.clip(-c2 / np.maximum(ds, 0.05) * np.gradient(ds, dr), -PACK_AMAX, PACK_AMAX)
+    vs = np.clip(ds, PACK_VISC_MIN, 1.0)
+    have = raw > 0.0
+    fa = np.where(have, raw2[1] / np.maximum(raw, 1.0), 0.0)
+    s["rad_fa"] = fa if s.get("rad_fa") is None else (1.0 - PACK_EMA) * s["rad_fa"] + PACK_EMA * fa
+    fr = np.where(have, raw2[7] / np.maximum(raw, 1.0), 0.0)
+    s["rad_f"] = fr if s.get("rad_f") is None else (1.0 - PACK_EMA) * s["rad_f"] + PACK_EMA * fr
+    fp = np.where(have, raw2[2] / np.maximum(raw, 1.0), 0.0)
+    s["rad_p"] = fp if s.get("rad_p") is None else (1.0 - PACK_EMA) * s["rad_p"] + PACK_EMA * fp
+    n0 = s.get("rad_n")
+    if n0 is None:
+        n0 = np.zeros((3, RAD_NB)); n0[2, :] = 1.0
+    t0 = s.get("rad_t")
+    if t0 is None:
+        t0 = np.full(RAD_NB, PLANE_T0)
+    cnt_ = np.maximum(raw, 1.0)
+    Ls = (raw2[3:6] - PLANE_FIX * raw) / (PLANE_FIX * cnt_)
+    Ln = np.linalg.norm(Ls, axis=0)
+    dom = have & (Ln > PLANE_DOM)
+    n1 = np.where(dom, Ls / np.maximum(Ln, 1e-12), n0)
+    n1 = np.where(np.sum(n1 * n0, axis=0) < 0.0, -n1, n1)
+    nn = np.where(have, (1.0 - PACK_EMA) * n0 + PACK_EMA * n1, n0)
+    nn[2, :] += 1e-6
+    nn /= np.maximum(np.linalg.norm(nn, axis=0), 1e-12)
+    t1 = raw2[6] / (PLANE_FIX * cnt_)
+    s["rad_n"] = nn
+    s["rad_t"] = np.where(have, (1.0 - PACK_EMA) * t0 + PACK_EMA * t1, t0)
+    w["rad_prof"] = (rc, s["rad_d"], s["rad_f"], s["rad_p"])
+    hud_ring_src(rc, s["rad_d"], nn)
+    sense = 1.0 - 2.0 * s["rad_fa"]
+    _polar_src(w, rc, s["rad_d"], nn[0], nn[1], nn[2], sense)
+    s["pack"].write(np.concatenate([a, vs, sense, nn[0], nn[1], nn[2], s["rad_t"]]).astype(np.float32).tobytes())
+    inb = (rc > R_IN) & (rc < R_OUT)
+    w["ring_cover"] = float(np.mean(ds[inb] > 0.3))
+    w["ring_dpeak"] = float(ds.max())
+    now = time.time()
+    if now - s.get("pack_t_log", 0.0) > 30.0:
+        s["pack_t_log"] = now
+        print(f"ringbox: PACKING peak density x{ds.max():.2f} of a fresh ring | cover {100 * w['ring_cover']:.0f} % "
+              f"(bins {R_IN}-{R_OUT} above 0.3) | push max {np.abs(a).max():.4f} | INNER r<1.35 mean x{ds[rc < 1.35].mean():.2f} "
+              f"edge {rc[np.argmax(ds > 0.3)]:.2f}, OUTER 1.6-2.4 mean x{ds[(rc > 1.6) & (rc < 2.4)].mean():.2f}",
+              file=sys.stderr, flush=True)
+        prof = " ".join(f"{e0:.1f}:{ds[(rc >= e0) & (rc < e0 + 0.1)].mean():.2f}" for e0 in np.arange(0.6, 2.6, 0.1))
+        print(f"ringbox: PROFILE (x fresh, 0.1 bins) {prof}", file=sys.stderr, flush=True)
 
 def ring_cells_from_counts(counts):
     """(K, 3) cell centres + (K,) masses for the non-empty cells of a RING_GRID_N^2 count array [iy, ix]."""
@@ -196,19 +1307,46 @@ def ring_kick(w, h):
 
 CNT_SAMPLE = 256
 CNT_EVERY = 1.0
-RING_LOW = 0.6
+RING_LOW = 1.0
 FEED_PAIR = ("A", "B")
 FEED_TIMEOUT = 150.0
 FEED_COOL = 60.0
 DIVE_DR = 0.3
-DIVE_F = np.linspace(0.30, 0.75, 10)
-DIVE_DVO = (0.0, 0.15, 0.3, 0.45)
-DIVE_RBURN = 0.8
+FLIP_R_FAR = 4.5
 DIVE_QMIN = 0.40
-DIVE_T = 8.0
+FEED_STYLE = "demolish"
+FEED_SLOT = "F"
+FEED_LANE = 2.15
+FEED_LANES = tuple(round(1.1 + 0.1 * i, 2) for i in range(13))
+FEED_LANE_CLEAR = 0.25
+FEED_SENSE_CLEAR = 0.5
+FEED_EDGE_D = 0.3
+FEED_BLAST_BACK = 0.3
+FEED_PAIR_CLEAR = 0.40
+FEED_DEMO_TIMEOUT = 400.0
+FEED_DEMO_E = 1.05
+FEED_DEMO_OVER = 0.85
+PLUNGE_QS = (0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80)
+PLUNGE_WIN = 0.30
+PLUNGE_WAIT_MAX = 300.0
+FEED_OPP = 0.95
+FEED_OPP_Q = 0.50
+FEED_OPP_EVERY = 0.5
+REFILL_COOL = 10.0
+PLUNGE_LEAD = 0.30
+PLUNGE_PREP = 1.5
+PLUNGE_NUKES = 2
+PLUNGE_TOF = np.arange(0.2, 3.01, 0.05)
+PLUNGE_EFF = 0.8
+DIVE_TOF = np.arange(3.0, 12.01, 0.25)
+DIVE_DV_SHARE = 0.35
+DIVE_SETUP = 1.5
+DIVE_DV_MAX = 0.6
+DIVE_GUIDE_EVERY = 0.1
+DIVE_COAST_T = 0.25
+DIVE_LATE = 1.5
 DIVE_PLAN_EVERY = 0.5
 DIVE_WAIT_MAX = 40.0
-DIVE_FLY_MAX = 8.0
 DIVE_EFF = 0.9
 LOG_S = 10.0
 SHIP_M, SHIP_R = 0.0, 0.006
@@ -304,6 +1442,104 @@ def _gate(rule, g):
     """A net gate overrides a rule only when it is decided (|g| > 0.5); near 0 the rule stands (warm start)."""
     return True if g > 0.5 else False if g < -0.5 else rule
 
+KNOB_FILE = os.path.expanduser("~/.cache/shader-backdrop/knob_pilot.npz")
+KNOB_ON = os.path.expanduser("~/.cache/shader-backdrop/knob_pilot_on")
+KNOBS = [("RING_LOW", "add", 0.25, 0.75, 1.30),
+         ("DIVE_DV_MAX", "mul", 0.5, 0.25, 1.2), ("DIVE_DV_SHARE", "mul", 0.5, 0.12, 0.8),
+         ("TRIM_HI", "add", 0.4, 1.05, 2.0), ("TRIM_LO", "add", 0.15, 0.85, 1.3),
+         ("NUKE_DV", "mul", 0.8, 0.04, 0.4), ("NUKE_SHARE", "add", 0.3, 0.25, 0.95),
+         ("LIFT_X", "add", 2.0, 1.0, 3.0),
+         ("FEED_OPP", "add", 0.15, 0.6, 1.1),
+         ("OVT_LEAD", "add", 0.06, 0.02, 0.20), ("OVT_TAU", "mul", 0.7, 0.5, 4.0),
+         ("OVT_DAMP", "add", 0.25, 0.0, 0.8), ("OVT_GAP", "add", 0.05, 0.21, 0.34),
+         ("ROSETTE_KP", "mul", 0.6, 0.8, 5.0), ("ROSETTE_KD", "mul", 0.6, 1.0, 6.0),
+         ("STAR_F", "add", 0.08, 0.45, 0.70),
+         ("RING_PAUSE", "add", 0.15, 0.0, 0.6),
+         ("FORM_TAU", "mul", 0.7, 0.5, 4.0), ("FORM_SWAP", "add", 0.5, 1.0, 3.0)]
+KNOB_OBS = 13
+KNOB_N = KNOB_OBS * len(KNOBS)
+KNOB_EVERY = 1.0
+_KNOB = dict(W=None, base=None, t=-1e9, poll=-1e9, mtime=None)
+
+def knob_set(theta):
+    """None = the plain rules (bases restored); else the flat weight vector (KNOB_OBS x len(KNOBS))."""
+    if _KNOB["base"] is None:
+        _KNOB["base"] = {k[0]: globals()[k[0]] for k in KNOBS}
+    _KNOB["W"] = None if theta is None else np.asarray(theta, dtype=np.float64).reshape(KNOB_OBS, len(KNOBS))
+    _KNOB["t"] = -1e9
+    if theta is None:
+        globals().update(_KNOB["base"])
+
+def knob_obs(w):
+    sim = w["sim"]
+    tm = w["team"]
+    o = [1.0, float(w.get("ring_frac", 1.0)) - 0.6]
+    errs = []
+    for m in MOONS:
+        nm = m[0]
+        if nm in w["ids"]:
+            p = _pp(w, nm)
+            o.append(min(max(p.m / m[2] - 1.0, -1.0), 3.0))
+            errs.append(orbit_err(w, *_xv(p), p.m, target_a(w, nm)))
+        else:
+            o.append(-1.0)
+    o.append(1.0 if tm.get("reload", 0.0) <= sim.t else 0.0)
+    o.append(1.0 if tm.get("mode") == "feed" or w.get("feed") is not None else 0.0)
+    o.append(1.0 if tm.get("mode") == "trim" else 0.0)
+    o.append(min(float(np.mean(errs)) / 0.05, 3.0) if errs else 3.0)
+    md = w.get("mode", MODE_NORMAL)
+    o += [1.0 if md == m else 0.0 for m in (MODE_SLING, MODE_ROSETTE, MODE_STAR, MODE_FARM)]
+    return np.array(o)
+
+def knob_base(nm):
+    """A knob's RULE value (what the goals are measured against), whatever a policy has set it to now."""
+    b = _KNOB["base"]
+    return b[nm] if b is not None and nm in b else globals()[nm]
+
+def knob_apply(w):
+    """Once per KNOB_EVERY sim units: knobs from the policy (no-op while the rules run plain)."""
+    if _KNOB["W"] is None or w["sim"] is None or w["sim"].t - _KNOB["t"] < KNOB_EVERY:
+        return
+    _KNOB["t"] = w["sim"].t
+    vals = knob_values(np.tanh(knob_obs(w) @ _KNOB["W"]))
+    knob_globals(vals)
+    w["knobs"] = vals
+
+def knob_values(out):
+    """tanh outputs (-1..1, one per KNOBS entry) -> {global: value}; 0 = the rule's base value. (RL brain shares it.)"""
+    if _KNOB["base"] is None:
+        _KNOB["base"] = {k[0]: globals()[k[0]] for k in KNOBS}
+    vals = {}
+    for (nm, how, span, lo, hi), t in zip(KNOBS, out):
+        b = _KNOB["base"][nm]
+        v = b + span * float(t) if how == "add" else b * math.exp(span * float(t))
+        vals[nm] = min(max(v, lo), hi)
+    vals["TRIM_LO"] = min(vals["TRIM_LO"], vals["TRIM_HI"] - 0.05)
+    return vals
+
+def knob_globals(vals):
+    globals().update(vals)
+
+def knob_poll(now):
+    """Live: re-read the knob policy when it changes; only while KNOB_ON exists."""
+    if now - _KNOB["poll"] < 2.0:
+        return
+    _KNOB["poll"] = now
+    try:
+        if not os.path.exists(KNOB_ON):
+            if _KNOB["W"] is not None:
+                knob_set(None); _KNOB["mtime"] = None
+                print("ringbox: KNOB PILOT off (plain rules)", file=sys.stderr)
+            return
+        mt = os.path.getmtime(KNOB_FILE)
+        if mt != _KNOB["mtime"]:
+            knob_set(np.load(KNOB_FILE)["theta"]); _KNOB["mtime"] = mt
+            print("ringbox: KNOB PILOT loaded", file=sys.stderr)
+    except Exception as e:
+        if _KNOB["W"] is not None:
+            knob_set(None)
+        print(f"ringbox: KNOB PILOT load failed: {e}", file=sys.stderr)
+
 V_CLOSE = 1.2
 K_POS, TAU_V = 2.0, 0.25
 D_STAND = 0.30
@@ -312,24 +1548,133 @@ FIRE_TOL = 0.06
 FIRE_COS = math.cos(math.radians(65.0))
 FIRE_COS_NOW = math.cos(math.radians(32.0))
 AVOID, AVOID_STAR = 0.12, 0.20
+EXT = dict(
+    star_r=None,
+    keepout=None,
+    grains_init=None,
+    setup=None,
+    pre_frame=None,
+    pre_grains=None,
+    grain_images=None,
+    grain_uniforms=None,
+    post_grains=None,
+    render=None,
+)
 STAR_ROUTE = 0.25
 STAR_SAFE = 0.03
 K_HOME, VR_MAX = 0.5, 0.15
-V_EJ = 1.0
+V_EJ = 3.0
+TRIM_CONE = math.cos(math.radians(15.0))
+EJ_SPEED = 0.1
+NUKE_SAFE = 0.8
 F_LASER = 5.0e-5
 D_SHAPE = 0.015
+GUIDANCE = "greedy"
+QL_ETA_R = 0.3
+QL_W = (1.0, 1.0, 1.0)
+QL_M, QL_N, QL_R = 3.0, 4.0, 2.0
+QL_WP, QL_K, QL_RPMIN = 1.0, 1.0, 0.5
+GUIDE_E_MAX = 0.6
+GUIDE_TILT = 0.5
+GUIDE_LATE = 0.25
+GUIDE_NOW = 1e9
+TRIM_P = dict(phi=(0.0, 180.0), theta=(0.0, 0.0), dist=(1.0, 1.0), ox=(0.0, 0.0), oy=(0.0, 0.0), share=0.5)
+TRIM_RECOIL = EJ_SPEED / V_EJ
+TRIM_RETRY = 30.0
+TRIM_TIMEOUT = 20.0
+TRIM_ORBIT_MAX = 4.0 * D_SHAPE
 SIZE_TOL = 0.002
 PAIR_C_LO, PAIR_C_HI = 1.6, 2.3
 PAIR_AIM = 0.1
+PAIR_GATE_DEG = 60.0
+PAIR_BUDGET = 8.5e-4
 LANE_TOL = 0.03
+PAIR_PARK = 0.30
+PAIR_FAR_SIZE = 0.10
+PAIR_BAND_SIZE = 0.03
+PAIR_INSERT_DEG = 120.0
+PAIR_ENTRY_MAX = 30.0
+PAIR_ENTRY_E = 0.05
 MODE_NORMAL = "normal"
-MODE_SLING = "slingshot"
-MODE_RECOVER = "recover"
 MODE_STAR = "star_sling"
 MODE_FARM = "star_farm"
 MODE_ROSETTE = "rosette"
+MODE_WEAVE = "weave"
+MODE_FREE = "free"
+FORM_MODES = (MODE_WEAVE, MODE_FREE)
+MODE_RETURN = "return"
+TRACK_MODES = FORM_MODES + (MODE_RETURN,)
+MODE_DUAL = "dual_ring"
+MODE_POLAR = "polar_ring"
+DUAL_KINDS = (MODE_DUAL, MODE_POLAR)
+STAR_KINDS = (MODE_STAR,) + DUAL_KINDS
+POLAR_N = np.array([0.0, -1.0, 0.0])
+POLAR_SWING_STEP = 0.25
+POLAR_SWING_MIN = math.radians(6.0)
+POLAR_ALIGN = math.radians(5.0)
+POLAR_PLANE_TAU = 3.0
+POLAR_UNSWING = np.array([0.0, 0.0, -1.0])
+POLAR_SENSE_SWITCH = 0.6
+POLAR_SENSE_MIN = 0.02
+MODE_SLING = "slingshot"
+MODE_RECOVER = "recover"
+MODE_PING = "star_pingpong"
+MODE_ECC = "eccentric"
+MODE_SHEP = "shepherd"
+MODE_RES = "resonance"
+MODE_SWAP = "swap_shoe"
+REMOVED_MODES = (MODE_SLING, MODE_RECOVER, MODE_PING, MODE_ECC, MODE_SHEP, MODE_RES, MODE_SWAP)
+DUAL_PLOW_LANES = (2.3, 2.15, 2.0)
+DUAL_FAT = 40.0
+DUAL_STALL_T = 15.0
+DUAL_STALL_DM = 0.3
+DUAL_INNER_MIN = 0.12
+DUAL_BURN_A = 2.0
+DUAL_BURN_HOLD_HI = 0.05
+DUAL_BURN_HOLD_LO = 0.015
+DUAL_BURN_POWER = 1.0
+DUAL_BURN_PHI = (90.0, 270.0)
+DUAL_BURN_TAU = 5.0
+DUAL_BURN_SHR = 0.45
+DUAL_BURN_DRIFT = 0.15
+DUAL_SHARE = 0.30
+DUAL_C_MIN = 0.5
+DUAL_RESCUE_SHARE = 0.4
+DUAL_KEEP_A = 2.55
+DUAL_KEEP_TRIM_HI = 1.3
+DUAL_KEEP_PHI = (100.0, 260.0)
+DUAL_KEEP_AIM = 0.9
+RETRO_LIFT_CLEAR = 0.15
+RETRO_LIFT_DT = 0.6
+RETRO_LIFT_DR = 0.08
+RETRO_LIFT_EVERY = 0.5
+DUAL_RETRO_PAIR_CLEAR = 0.6
+DUAL_FEED_C_HI = 0.03
+DUAL_FEED_C_LO = 0.01
+DUAL_FEED_LANE = DUAL_BURN_A
+DUAL_FEED_C_CLEAR = 0.3
+DUAL_FEED_MIN = 0.05
+DUAL_CHECK = 20.0
+DUAL_LIFT_TOL = 0.05
+DUAL_XFER_MAX = 80.0
+DUAL_CIRC_VR = 0.02
+DUAL_SCOOP_EDGES = (3.6, 4.0, 4.6)
+DUAL_SCOOP_MIN = 0.01
+DUAL_SCOOP_Q = 0.6
+DUAL_SCOOP_OUT = 0.05
+DUAL_SCOOP_MAX_SWEEPS = 2
+DUAL_SCOOP_AMAX = 4.2
+DUAL_SCOOP_ORB_MIN = 2
+DUAL_SCOOP_ORB_MAX = 4
+DUAL_SCOOP_STALL = 0.1
+DUAL_SCOOP_EMA = 0.3
+DUAL_SCOOP_CIRC = 0.006
+DUAL_SCOOP_SETTLE = 5.0
+DUAL_SCOOP_ROUND_T = 35.0
+DUAL_SCOOP_XFER_MAX = 1.5
 REFILL_ORDER = ("C", "A", "B")
 LIFT_M = 7.6e-4
+LIFT_X = 1.0
 LIFT_R = 0.098
 LIFT_R0 = 0.40
 STAR_LIFT_J = 2.0e-3
@@ -337,23 +1682,47 @@ FARM_STATION_R = 0.55
 FARM_TIMEOUT = 90.0
 ROSETTE_A = PAIR_A
 ROSETTE_ANG = 2.0 * math.pi / 3.0
-ROSETTE_K_PHASE = 0.38
+ROSETTE_K_PHASE_R = 0.30
+ROSETTE_R_OFF = 0.15
 ROSETTE_K_RAD = 0.55
+ROSETTE_VR_MAX = 0.15
 ROSETTE_KP = 2.20
 ROSETTE_KD = 2.60
-ROSETTE_DV_LIMIT = 0.15
+ROSETTE_DV_LIMIT = 0.01
 ROSETTE_PHASE_TOL = 0.06
 ROSETTE_R_TOL = 0.06
 ROSETTE_TIMEOUT = 320.0
 STAR_F = 0.55
+STAR_TILT = math.radians(25.0)
+STAR_HOLD_A = 2.8
+STAR_FLAT_R = 2.3
 STAR_MIN_R = 0.33
 STAR_ARM_EVERY = 2.0
 STAR_BRAKE_TOL = 0.03
 STAR_CATCH_TOL = 0.03
-SLING_C_MIN, SLING_C_MAX = 2.55, 2.80
-SLING_C_DEFAULT = 2.75
-SLING_RECOVER_TIMEOUT = 500.0
-MIN_MASS = 0.3
+FORMS = {
+    MODE_WEAVE: dict(A=(1.80, 0.0, 30.0, 0.0, 0.0), B=(1.80, 0.0, 30.0, 120.0, 0.0), C=(1.80, 0.0, 150.0, 240.0, 0.0)),
+}
+WEAVE_PHASE = dict(B=340.0, C=75.0)
+FORM_TAU = 1.5
+FORM_SWAP = 1.5
+FORM_K_POS, FORM_VR_MAX = 0.5, 0.15
+FORM_DV_LIMIT = 0.02
+FORM_K_PH, FORM_R_OFF = 0.30, 0.10
+FORM_LOCK_V, FORM_LOCK_PH = 0.02, 0.10
+FORM_TURN_COS = math.cos(math.radians(45.0))
+FORMS[MODE_RETURN] = dict(A="home", B="home", C="home")
+RETURN_PH, RETURN_MAX = 0.7, 250.0
+OVT_GAP = 0.26
+OVT_LEAD = 0.08
+OVT_TAU = 1.5
+OVT_DAMP = 0.3
+OVT_FIRE_ON, OVT_FIRE_OFF = 0.004, 0.0015
+MIN_MASS = 0.0
+DEMO_ROOM = 1.8
+TRIM_HI, TRIM_LO = 1.05, 1.01
+PAIR_FEED_WAIT = 1.3
+DEMO_COOL = 120.0
 Q_STAR = 0.2
 DEMO_OVER = 1.2
 DEMO_FRAC = 0.32
@@ -367,6 +1736,11 @@ NUKE_V = 0.8
 FUSE = 0.04
 FUSE_NEAR = 0.16
 NUKE_LIFE = 3.0
+DEFLECT = True
+DEFLECT_AHEAD = 1.0
+DEFLECT_R = 1.5
+DEFLECT_K = 1.5
+DEFLECT_J = 0.25
 NUKE_RELOAD = 4.0
 NUKE_SHARE = 0.6
 J_NUKE_MAX = 1.0e-4
@@ -391,7 +1765,7 @@ RACE_LEAD_D = 0.6
 RACE_PILOTS = (dict(name="late braker", v=2.2, lead=0.2), dict(name="smooth line", v=2.05, lead=0.9))
 PAIR_HYST = 0.05
 HERD_START = 0.4
-HERD_DONE_R, HERD_DONE_V = 0.12, 1.0e-3
+HERD_DONE_R, HERD_DONE_V = 0.12, 2.5e-4
 HERD_TIMEOUT = 300.0
 HERD_COOL = 60.0
 HERD_ROSETTE_LOSE = 0.65
@@ -400,10 +1774,100 @@ HERD_DV_MIN = 1.0e-3
 HERD_SHARE = 0.8
 HERD_STATION_R = 0.6
 HERD_FIRE_COS = math.cos(math.radians(30.0))
+R_SUB0 = 0.60
+R_GLOW_K = 1.5
+RING_BAND = (0.8 * R_IN, 1.35 * R_OUT)
+RING_VISC_TAU = 60.0
+RAD_NB = 256
+RAD_ROWS = 8
+PACK_ROWS = 7
+PLANE_FIX = 1024.0
+PLANE_DOM = 0.3
+PLANE_T0 = 0.05
+PACK_C = 0.05
+PACK_DMAX = 3.0
+PACK_AMAX = 0.02
+PACK_VISC_MIN = 0.0
+PACK_EMA = 0.3
 V_EJ_STAR = 3.0
 STAR_EJ_MAX = 40000
 
+GRAIN_SIZES = (100.0, 20.0, 2)
+SIZES_TEST_FILE = os.path.expanduser("~/.cache/shader-backdrop/ringbox_sizes.json")
+_SIZES = {"m": None, "p": None}
+
+def _size_norm(smax, big, dot):
+    """1 / mean drawn weight for these settings (a big grain = dot^2 pixels at half weight): the ring's mean brightness
+    stays where it was without sizes. Exact integral of s^2 x n(s), n ~ s^-3 on [1, smax]."""
+    c = 2.0 / (1.0 - smax ** -2)
+    lo = c * math.log(min(big, smax))
+    hi = c * math.log(smax / big) if big < smax else 0.0
+    return 1.0 / (lo + hi * 0.5 * dot * dot)
+
+def size_params():
+    """(max, big, norm, dot) for ring.comp, from GRAIN_SIZES or the test override file."""
+    try:
+        m = os.stat(SIZES_TEST_FILE).st_mtime
+    except OSError:
+        m = None
+    if m != _SIZES["m"] or _SIZES["p"] is None:
+        smax, big, dot = GRAIN_SIZES
+        if m is not None:
+            try:
+                d = json.load(open(SIZES_TEST_FILE))
+                smax, big, dot = float(d["max"]), float(d["big"]), int(d["dot"])
+            except Exception:
+                pass
+        _SIZES.update(m=m, p=(smax, big, _size_norm(smax, big, dot), dot))
+    return _SIZES["p"]
+SIZES_OFF_FILE = os.path.expanduser("~/.cache/shader-backdrop/ringbox_sizes_off")
+CAM_TEST_FILE = os.path.expanduser("~/.cache/shader-backdrop/ringbox_camtest.json")
+_CAMTEST = {"m": None, "k": None}
+
+def _cam_test():
+    try:
+        m = os.stat(CAM_TEST_FILE).st_mtime
+    except OSError:
+        _CAMTEST.update(m=None, k=None)
+        return None
+    if m != _CAMTEST["m"]:
+        try:
+            _CAMTEST.update(m=m, k=float(json.load(open(CAM_TEST_FILE))["k"]))
+        except Exception:
+            _CAMTEST.update(m=m, k=None)
+    return _CAMTEST["k"]
+
+def ridep_update(dt):
+    """2026-11-21 RIDE (scope.md): the view follows the cockpit orientation through a critically damped spring (small
+    lag): the ship may be lively, the viewer is not whipped. Once per frame, only in RIDE; the manual cockpit = raw pose."""
+    tf, tu = np.array(_PLAYER["fw"], dtype=float), np.array(_PLAYER["up"], dtype=float)
+    if _RIDEP["fw"] is None:
+        _RIDEP.update(fw=tf, up=tu, vf=np.zeros(3), vu=np.zeros(3))
+        return
+    w2, w = RIDEP_W * RIDEP_W, 2.0 * RIDEP_W
+    for k, kv, t in (("fw", "vf", tf), ("up", "vu", tu)):
+        v = _RIDEP[kv] + (w2 * (t - _RIDEP[k]) - w * _RIDEP[kv]) * dt
+        x = _RIDEP[k] + v * dt
+        _RIDEP[kv] = v
+        _RIDEP[k] = x / max(float(np.linalg.norm(x)), 1e-9)
+
 def camera():
+    k_test = _cam_test()
+    if k_test is not None:
+        el, az, dist = CAM_EL, CAM_AZ, CAM_D * k_test
+        ce, se = math.cos(el), math.sin(el)
+        ca, sa = math.cos(az), math.sin(az)
+        ro = np.array([dist * ce * sa, -dist * ce * ca, dist * se])
+        fw = -ro / np.linalg.norm(ro)
+        rt = _cross(fw, [0.0, 0.0, 1.0]); rt /= np.linalg.norm(rt)
+        return ro, fw, rt, _cross(rt, fw)
+    if CAM_MODE == "pilot" and _PLAYER["ro"] is not None and _RIDEP["fw"] is not None:
+        fw = _RIDEP["fw"]
+        rt = _cross(fw, _RIDEP["up"])
+        rt = rt / max(float(np.linalg.norm(rt)), 1e-9)
+        return np.array(_PLAYER["ro"]), fw, rt, _cross(rt, fw)
+    if CAM_MODE in ("cockpit", "pilot") and _PLAYER["ro"] is not None:
+        return np.array(_PLAYER["ro"]), _PLAYER["fw"], _PLAYER["rt"], _PLAYER["up"]
     if CAM_MODE == "free" and _FREE["ro"] is not None:
         fw, rt, up = free_basis()
         return np.array(_FREE["ro"]), fw, rt, up
@@ -439,21 +1903,21 @@ def new_world():
              home={m[0]: (PAIR_A if m[0] in PAIR else m[1]) for m in MOONS}, mass0={m[0]: m[2] for m in MOONS}, contacts={}, nukes={}, n_nuke=0,
              ships={s: dict(reload=0.0, laser=False, a=np.zeros(3), beam=None, dead_until=None) for s in SHIPS},
              team=dict(target=None, dir=None, t0=0.0, J=0.0, dm=0.0), emit=[], carry={}, flash=[],
-             mode=MODE_NORMAL, mode_c_lo=PAIR_C_LO, mode_c_hi=PAIR_C_HI, mode_target_c=2.75,
-             mode_t0=0.0, mode_seen=False, coast=False, retro_mass=None, farm=None, refill_catch=None,
+             mode=MODE_NORMAL, mode_c_lo=PAIR_C_LO, mode_c_hi=PAIR_C_HI,
+             mode_t0=0.0, mode_seen=False, coast=False, retro=None, farm=None, refill_catch=None,
              star=dict(phase="brake", allow=False, last_check=-1e9, plan=None, t0=0.0),
-             star_lum=1.0, star_spot=0.0, star_mode=0, flare=None, flare_next=FLARE_FIRST, n_flare=0,
+             star_lum=1.0, star_spot=0.0, star_mode=_load_skin(), flare=None, flare_next=FLARE_FIRST, n_flare=0,
              rosette=None, ring_mass=0.0, n_refill=0, L_ext=np.zeros(3),
              n_det=0, n_miss=0, n_wreck=0, dm_total=0.0)
     w["mass_total0"] = 1.0 + sum(m[2] for m in MOONS)
-    w.update(ring_live=GW * GH, ring_frac=1.0, ring_in=0.0, ring_in_star=0.0)
+    w.update(ring_live=N_RING0, ring_frac=1.0, ring_in=0.0, ring_in_star=0.0, ring_stir=0.0, ring_retro=0.0, ring_polar=0.0)
     if rebound is None:
         return w
     sim = rebound.Simulation()
     sim.G = 1.0
     sim.integrator = "ias15"
-    sim.collision = "direct"
-    sim.add(m=1.0, r=STAR_R)
+    sim.collision = "line"
+    sim.add(m=1.0, r=EXT["star_r"](1.0) if EXT["star_r"] else STAR_R)
     for name, a, gm, rad, inc, ph in MOONS:
         i, p = math.radians(inc), math.radians(ph)
         v = math.sqrt((1.0 + gm) / a)
@@ -502,6 +1966,7 @@ def _merge_resolver(w):
             w["contacts"].setdefault(w["ids"][s], (w["ids"][o], np.array(ps.xyz)))
             return 0
         pi, pj = sim.particles[i], sim.particles[j]
+        w["n_coll"] = w.get("n_coll", 0) + 1
         k, d = (i, j) if pi.m >= pj.m else (j, i)
         pk, pd = sim.particles[k], sim.particles[d]
         mk, md = pk.m, pd.m
@@ -542,7 +2007,7 @@ def _merge_resolver(w):
                 phi -= sim.G * po.m / max(math.sqrt((po.x - xc[0]) ** 2 + (po.y - xc[1]) ** 2 + (po.z - xc[2]) ** 2), 1e-9)
             w["E_grain"] += m_ej * (0.5 * float(vc @ vc) + phi) + KE_ej
             r_b = R * (m_lr / M) ** (1.0 / 3.0) if m_lr > 0.0 else R
-            w["emit"].append((xc, vc, np.array([0.0, 0.0, 1.0]), r_b, n_gr, -1.0, s_ej))
+            w["emit"].append((xc, vc, np.array([0.0, 0.0, 1.0]), r_b, n_gr, -1.0, s_ej, _tag(nd)))
             w["dm_total"] += m_ej
             w["ring_mass"] += m_ej
             if m_ej > 0.02 * M:
@@ -593,7 +2058,7 @@ def tidal(w, nm):
             phi -= sim.G * po.m / max(float(np.linalg.norm(np.array(po.xyz) - x)), 1e-9)
     w["E_grain"] += m * (0.5 * float(v @ v) + phi)
     n = int(m / GRAIN_MASS)
-    w["emit"].append((x, v, np.array([0.0, 0.0, 1.0]), p.r, n, -1.0, 1e-6))
+    w["emit"].append((x, v, np.array([0.0, 0.0, 1.0]), p.r, n, -1.0, 1e-6, _tag(nm)))
     sim.remove(k)
     w["ids"].remove(nm)
     w["heat"].pop(nm, None)
@@ -621,6 +2086,10 @@ def peri(w, nm):
     e = math.sqrt(max(0.0, 1.0 + 2.0 * E * h2 / (mu * mu)))
     return h2 / (mu * (1.0 + e))
 
+def _books(w):
+    """Everything the energy check adds up (sim energy + heat - pair binding - external + grains)."""
+    return energy(w) + w["E_heat"] - w["E_self"] - w["E_ext"] + w["E_grain"]
+
 def phys_step(w, h):
     """Advance the world by h sim units: gravity + collisions (REBOUND: merge / chip / shatter), then the Roche limit,
     then the walls (toy rule 1)."""
@@ -628,10 +2097,16 @@ def phys_step(w, h):
     if sim is None or h <= 0.0:
         return
     ring_kick(w, h)
+    coll0 = w.get("n_coll", 0)
+    b0 = _books(w)
     sim.integrate(sim.t + h)
     for nd in w.pop("pending_remove", []):
         if nd in w["ids"]:
             w["ids"].remove(nd)
+    if w.get("n_coll", 0) != coll0:
+        d = _books(w) - b0
+        w["E_heat"] -= d
+        w["E_geom"] = w.get("E_geom", 0.0) + d
     st = sim.particles[0]
     tide = w.setdefault("tide", {})
     torn = []
@@ -649,17 +2124,68 @@ def phys_step(w, h):
     for nm in torn:
         tide.pop(nm, None)
         tidal(w, nm)
-    for k in range(sim.N):
+    gone = []
+    for k in range(1, sim.N):
         p = sim.particles[k]
-        lim = BOX_W - p.r
-        for ax in ("x", "y", "z"):
-            q, vax = getattr(p, ax), "v" + ax
-            qv = getattr(p, vax)
-            if abs(q) > lim and q * qv > 0.0:
-                setattr(p, vax, -WALL_E * qv)
-                w["E_ext"] += 0.5 * p.m * (WALL_E ** 2 - 1.0) * qv * qv
-                w["n_wall"] += 1
-                w["log"].append(f"WALL {w['ids'][k]} ({ax}, speed {abs(qv):.3f})")
+        dx, dy, dz = p.x - st.x, p.y - st.y, p.z - st.z
+        r2 = dx * dx + dy * dy + dz * dz
+        nm_k = w["ids"][k]
+        powered = nm_k in SHIPS or nm_k == PLAYER
+        if r2 > (2.0 * R_EXIT if powered else R_EXIT) ** 2:
+            ux, uy, uz = p.vx - st.vx, p.vy - st.vy, p.vz - st.vz
+            if not powered or (0.5 * (ux * ux + uy * uy + uz * uz) >= (st.m + p.m) / math.sqrt(r2)
+                               and dx * ux + dy * uy + dz * uz > 0.0):
+                gone.append(w["ids"][k])
+    for nm in gone:
+        leave(w, nm)
+
+def leave(w, nm):
+    """THE EXIT (2026-10-24): a body on an open orbit beyond R_EXIT leaves the system. Mass -> mass_out; the energy and
+    angular momentum it carries away -> E_ext / L_ext (booked). A ship leaving = a wreck (rebuilt on the park orbit)."""
+    sim = w["sim"]
+    if nm not in w["ids"]:
+        return
+    if nm in SHIPS or nm == PLAYER:
+        wreck(w, nm, "nothing -- it flew out of the system")
+        return
+    e0, L0 = energy(w), ang_mom(w)
+    k = w["ids"].index(nm)
+    m = sim.particles[k].m
+    r = float(np.linalg.norm(np.array(sim.particles[k].xyz) - np.array(sim.particles[0].xyz)))
+    sim.remove(k)
+    w["ids"].remove(nm)
+    w["heat"].pop(nm, None)
+    w["nukes"].pop(nm, None)
+    w["E_ext"] += energy(w) - e0
+    w["L_ext"] = w.get("L_ext", np.zeros(3)) + (ang_mom(w) - L0)
+    w["mass_out"] = w.get("mass_out", 0.0) + m
+    w["n_left"] = w.get("n_left", 0) + 1
+    if kind(nm) == "moon":
+        w["log"].append(f"LEFT THE SYSTEM: {nm} ({m:.1e}) at {r:.1f} from the star -- its slot is free")
+
+def recenter(api, w):
+    """STAR-CENTRED FRAME (2026-10-24): shift every body and every grain by minus the star's position and velocity.
+    Gravity sees only relative positions, so nothing feels it; the frame-dependent books are booked (E_ext, L_ext)."""
+    sim = w["sim"]
+    if sim is None:
+        return
+    st = sim.particles[0]
+    dx = np.array(st.xyz)
+    dv = np.array(st.vxyz)
+    if float(np.linalg.norm(dx)) < 1e-9 and float(np.linalg.norm(dv)) < 1e-12:
+        return
+    e0, L0 = energy(w), ang_mom(w)
+    for p in sim.particles:
+        p.x -= dx[0]; p.y -= dx[1]; p.z -= dx[2]
+        p.vx -= dv[0]; p.vy -= dv[1]; p.vz -= dv[2]
+    w["E_ext"] += energy(w) - e0
+    w["L_ext"] = w.get("L_ext", np.zeros(3)) + (ang_mom(w) - L0)
+    s = api.state
+    if s.get("k_shift") is not None:
+        for P, V, n in ((s["gpos"], s["gvel"], GW), (s["epos"], s["evel"], EW)):
+            api.run(s["k_shift"], ((n + 15) // 16, (n + 15) // 16, 1), images={0: P, 1: V},
+                    uniforms={"u_shX": tuple(map(float, dx)), "u_shV": tuple(map(float, dv)), "u_shN": (n, n)})
+    return dx
 
 def cool(w, dt_real):
     """Heat relaxes toward the star-light equilibrium (COOL_TAU real seconds; declared speed-up)."""
@@ -721,9 +2247,11 @@ def refill_slot(w):
             return nm
     return None
 
-def _lift_phase(w, target=None):
-    """Pick the spawn angle. The transfer crosses A/B/C's lanes, so a quick endpoint gap is not enough: dry-run the
-    transfer on copies of the sim and keep the lane with the most clearance from the star and the existing moons."""
+def _lift_phase(w, target=None, sense=1.0, with_clear=False, n_pl=None):
+    """Pick the spawn angle. 2026-10-24 (user: calculate, never simulate): the transfer is a known half ellipse
+    (periapsis r0 at the spawn angle, apocenter = the slot). For each angle: when it crosses each moon's distance
+    (Kepler's equation) and where that moon is then on its own orbit (+- a short window, by formula) -> the clearance;
+    keep the first angle with room, else the most room."""
     sim = w["sim"]
     st = sim.particles[0]
     M0 = max(float(st.m), 1e-9)
@@ -732,41 +2260,36 @@ def _lift_phase(w, target=None):
     a_mid = 0.5 * (r0 + target)
     v0 = math.sqrt(M0 * max(2.0 / r0 - 1.0 / a_mid, 0.0))
     t_end = math.pi * math.sqrt(max(a_mid, 1e-6) ** 3 / M0) * 1.12 + 0.2
-    moon_idx = [i for i, nm in enumerate(w["ids"]) if kind(nm) == "moon"]
-    xs, vs = np.array(st.xyz), np.array(st.vxyz)
+    moons = [(nm, *_rel(w, nm), _pp(w, nm).r) for nm in w["ids"] if kind(nm) == "moon"]
+    retro = sense < 0.0 or n_pl is not None
+    e1, e2 = (None, None) if n_pl is None else _plane_basis(n_pl)
+    dts = ((-RETRO_LIFT_DT, -0.3, -0.15, 0.0, 0.15, 0.3, RETRO_LIFT_DT) if retro else (-0.3, -0.15, 0.0, 0.15, 0.3))
+    drs = (-RETRO_LIFT_DR, 0.0, RETRO_LIFT_DR) if retro else (0.0,)
+    need = RETRO_LIFT_CLEAR if retro else 0.12
     best, best_clear = 0.0, -9.9
     for i in range(24):
         a = 2.0 * math.pi * i / 24.0
-        x = xs + r0 * np.array([math.cos(a), math.sin(a), 0.0])
-        v = vs + v0 * np.array([-math.sin(a), math.cos(a), 0.0])
-        try:
-            sim2 = sim.copy()
-            sim2.collision = "none"
-            sim2.add(m=LIFT_M, r=LIFT_R, x=float(x[0]), y=float(x[1]), z=float(x[2]),
-                     vx=float(v[0]), vy=float(v[1]), vz=float(v[2]))
-            k = sim2.N - 1
-            clear, ok = 9.9, True
-            while sim2.t < t_end and ok:
-                sim2.integrate(min(sim2.t + 0.06, t_end))
-                tp = sim2.particles[k]
-                for j in moon_idx:
-                    pm = sim2.particles[j]
-                    d = math.sqrt((tp.x - pm.x) ** 2 + (tp.y - pm.y) ** 2 + (tp.z - pm.z) ** 2)
-                    gap = d - pm.r - LIFT_R
-                    clear = min(clear, gap)
-                    if gap < 0.03:
-                        ok = False
-                        break
-                d = math.sqrt((tp.x - xs[0]) ** 2 + (tp.y - xs[1]) ** 2 + (tp.z - xs[2]) ** 2)
-                if d < st.r + LIFT_R + 0.05:
-                    ok = False
-        except Exception:
-            clear, ok = -9.9, False
+        if n_pl is None:
+            x = r0 * np.array([math.cos(a), math.sin(a), 0.0])
+            v = sense * v0 * np.array([-math.sin(a), math.cos(a), 0.0])
+        else:
+            x = r0 * (math.cos(a) * e1 + math.sin(a) * e2)
+            v = v0 * (-math.sin(a) * e1 + math.cos(a) * e2)
+        clear = 9.9
+        for nm, xm, vm, rm in moons:
+            R = float(np.linalg.norm(xm))
+            for dr in drs:
+                for tc in kepler.crossing_times(x, v, M0, R + dr, t_end):
+                    for dt in dts:
+                        t = max(tc + dt, 0.0)
+                        xl, _ = kepler.propagate(x, v, t, M0)
+                        xo, _ = kepler.propagate(xm, vm, t, M0)
+                        clear = min(clear, float(np.linalg.norm(xl - xo)) - rm - LIFT_R)
         if clear > best_clear:
             best, best_clear = a, clear
-        if ok and clear > 0.12:
-            return a
-    return best
+        if clear > need:
+            return (a, clear) if with_clear else a
+    return (best, best_clear) if with_clear else best
 
 def lift_star(w, slot=None, pos=None):
     """REFILL SHOT: take LIFT_M from the star and put it on the transfer orbit (periapsis LIFT_R0, apocenter = the
@@ -781,34 +2304,57 @@ def lift_star(w, slot=None, pos=None):
         return None
     st = sim.particles[0]
     M0 = float(st.m)
-    m = min(LIFT_M, 0.25 * M0)
-    if m < 0.5 * LIFT_M:
+    m_d = mass_target(slot) or LIFT_M
+    m = min(LIFT_X * m_d, 0.25 * M0)
+    if slot == FEED_SLOT:
+        room = 0.9 * max(GW * GH - float(w.get("ring_alive", GW * GH)), 0.0) * RING_GRAIN_M
+        m = min(m, room)
+        if m < 0.2 * LIFT_M:
+            w["log"].append(f"RING FEED: no room in the ring for a feed moon ({room:.1e}) -- no lift")
+            return None
+        m_d = m
+    if m < 0.5 * m_d:
         w["log"].append("REFILL: the star is too light for another lift")
         return None
-    target = w["home"].get(slot, 2.55)
+    home = w["home"].get(slot, 2.55)
+    target = lift_target(w, slot)
     r0 = max(LIFT_R0, st.r + 0.12)
     a_mid = 0.5 * (r0 + target)
     v0 = math.sqrt(M0 * max(2.0 / r0 - 1.0 / a_mid, 0.0))
-    phi = _lift_phase(w, target)
+    sense = -1.0 if ((slot == FEED_SLOT and (w.get("feed") or {}).get("retro"))
+                     or ((w.get("farm") or {}).get("retro") and (w.get("farm") or {}).get("slot") == slot)) else 1.0
+    n_pl = _plane_n(w, slot)
+    phi, clr = _lift_phase(w, target, sense, with_clear=True, n_pl=n_pl)
+    if sense < 0.0 and clr < RETRO_LIFT_CLEAR:
+        w["log"].append(f"RETRO LIFT of {slot}: no safe crossing of the moons' lanes at the blast (clear {clr:+.2f}) -- no lift")
+        return None
     xs, vs = np.array(st.xyz), np.array(st.vxyz)
-    x = xs + r0 * np.array([math.cos(phi), math.sin(phi), 0.0])
-    v = vs + v0 * np.array([-math.sin(phi), math.cos(phi), 0.0])
+    if n_pl is None:
+        x = xs + r0 * np.array([math.cos(phi), math.sin(phi), 0.0])
+        v = vs + sense * v0 * np.array([-math.sin(phi), math.cos(phi), 0.0])
+    else:
+        e1, e2 = _plane_basis(n_pl)
+        x = xs + r0 * (math.cos(phi) * e1 + math.sin(phi) * e2)
+        v = vs + v0 * (-math.sin(phi) * e1 + math.cos(phi) * e2)
     L0 = ang_mom(w)
     vst = (M0 * vs - m * v) / (M0 - m)
     st.m = M0 - m
     st.vx, st.vy, st.vz = float(vst[0]), float(vst[1]), float(vst[2])
-    sim.add(m=m, r=LIFT_R, x=float(x[0]), y=float(x[1]), z=float(x[2]),
+    r_d = {mm[0]: mm[3] for mm in MOONS}.get(slot)
+    r_l = LIFT_R if r_d is None else r_d * (m / m_d) ** (1.0 / 3.0)
+    sim.add(m=m, r=r_l, x=float(x[0]), y=float(x[1]), z=float(x[2]),
             vx=float(v[0]), vy=float(v[1]), vz=float(v[2]))
     w["ids"].append(slot)
     w["heat"][slot] = t_eq(r0)
-    w["home"][slot] = target
-    w["mass0"][slot] = m
+    w["home"][slot] = home
+    w["mass0"][slot] = mass_target(slot) or m
+    w["demo_ok_t"] = w["sim"].t + DEMO_COOL
     w["n_refill"] += 1
     w["L_ext"] += ang_mom(w) - L0
     q = np.array(st.xyz) if pos is None else np.array(pos, dtype=float)
     w["flash"].append((q, sim.t, STAR_LIFT_J))
     w["flash"] = w["flash"][-4:]
-    w["log"].append(f"REFILL: lifted {m:.2e} from the star -> {slot} at r {r0:.2f}, transfer apocenter "
+    w["log"].append(f"REFILL: lifted {m:.2e} ({m / m_d * 100:.0f} % of its design) from the star -> {slot} at r {r0:.2f}, transfer apocenter "
                     f"{target:.2f}, launch speed {v0:.3f}; waiting for the catch")
     return slot
 
@@ -866,19 +2412,107 @@ def pair_state(w):
     da = aA - aB
     return 3.0 / (8.0 * mu) * (da / am) ** 2 + _hs_f(th), th, da, am, mA, mB, mu
 
+def _pair_hs_target(w, nm, ps):
+    """The horseshoe lane moon nm (A or B) should be on right now, from the pair state ps."""
+    C, th, da, am, mA, mB, mu = ps
+    am_t = min(max(am, PAIR_A - LANE_TOL), PAIR_A + LANE_TOL)
+    lo = w.get("mode_c_lo", PAIR_C_LO)
+    hi = w.get("mode_c_hi", PAIR_C_HI)
+    C_t = min(max(C, lo + PAIR_AIM), hi - PAIR_AIM)
+    if w.get("pair_entry") is not None:
+        C_t = 0.5 * (lo + hi)
+    da_t = math.copysign(am_t * math.sqrt(max(0.0, 8.0 * mu / 3.0 * (C_t - _hs_f(th)))), da if da != 0.0 else 1.0)
+    return am_t + da_t * mB / (mA + mB) if nm == PAIR[0] else am_t - da_t * mA / (mA + mB)
+
+def _orbit_e(w, nm):
+    """Eccentricity of moon nm's orbit round the star (osculating)."""
+    r, u = _rel(w, nm)
+    mu = float(w["sim"].particles[0].m + _pp(w, nm).m)
+    hv = _cross(r, u)
+    return float(np.linalg.norm(_cross(u, hv) / mu - r / max(float(np.linalg.norm(r)), 1e-9)))
+
+def _pair_opening(w):
+    """Is the pair's angle apart growing? A ahead of B (signed phi) and A on the inner (faster) lane -> A pulls away."""
+    phi, da = _ovt_state(w)
+    return phi * da < 0.0
+
+def pair_entry(w):
+    """PAIR LANE ENTRY (2026-10-28): the pair member off its lane by more than PAIR_FAR_SIZE and what it does now:
+    ("park", nm) = it waits PAIR_PARK inside / outside the horseshoe lane; ("cross", nm) = it crosses into the lane
+    (started with the partner > PAIR_INSERT_DEG away and opening; latched until it is in the lane or PAIR_ENTRY_MAX).
+    None = both members are in their lanes."""
+    ps = pair_state(w)
+    if ps is None:
+        w["pair_entry"] = None
+        return None
+    t = w["sim"].t
+    far = []
+    for nm in PAIR:
+        err = abs(_orbit_a(w, nm)[0] / _pair_hs_target(w, nm, ps) - 1.0)
+        if err > PAIR_FAR_SIZE:
+            far.append((err, nm))
+    pe = w.get("pair_entry")
+    if pe is not None:
+        if pe["moon"] in [f[1] for f in far] and t - pe["t0"] <= PAIR_ENTRY_MAX:
+            return ("cross", pe["moon"])
+        w["log"].append(f"PAIR ENTRY: {pe['moon']} is {'in the horseshoe lane' if pe['moon'] not in [f[1] for f in far] else 'still off its lane'} "
+                        f"after {t - pe['t0']:.1f} su")
+        w["pair_entry"] = None
+    if not far:
+        w["pair_park"] = None
+        return None
+    nm = max(far)[1]
+    e = _orbit_e(w, nm)
+    partner = PAIR[1] if nm == PAIR[0] else PAIR[0]
+    p_ok = (abs(_orbit_a(w, partner)[0] / _pair_hs_target(w, partner, ps) - 1.0) < PAIR_BAND_SIZE
+            and _orbit_e(w, partner) < PAIR_ENTRY_E)
+    if ps[1] > math.radians(PAIR_INSERT_DEG) and _pair_opening(w) and e < PAIR_ENTRY_E and p_ok:
+        w["pair_entry"] = dict(moon=nm, t0=t)
+        w["pair_park"] = None
+        w["log"].append(f"PAIR ENTRY: {nm} crosses into the horseshoe lane ({math.degrees(ps[1]):.0f} deg from its partner "
+                        f"and opening; lane {_orbit_a(w, nm)[0]:.2f} -> {_pair_hs_target(w, nm, ps):.2f})")
+        return ("cross", nm)
+    if w.get("pair_park") != nm:
+        w["pair_park"] = nm
+        w["log"].append(f"PAIR ENTRY: {nm} is {max(far)[0] * 100:.0f} % off its lane (e {e:.2f}) -- it parks {PAIR_PARK:.2f} "
+                        f"{'inside' if _orbit_a(w, nm)[0] < _pair_hs_target(w, nm, ps) else 'outside'} until it is round "
+                        f"(e < {PAIR_ENTRY_E}) and its partner is {PAIR_INSERT_DEG:.0f} deg away and opening ({math.degrees(ps[1]):.0f} deg now"
+                        f"{'' if p_ok else f'; {partner} is off its own lane and gets fixed first'})")
+    return ("park", nm)
+
+def pair_exempt(w, nm):
+    """The pair gate never pauses the lane entry (a member parking or crossing) nor the fix of a member inside the
+    death band (PAIR_BAND_SIZE off the horseshoe lane): coasting through the pass there IS the collision."""
+    pe = pair_entry(w)
+    if pe is not None and pe[1] == nm:
+        return True
+    ps = pair_state(w)
+    if ps is None or nm not in PAIR:
+        return False
+    aT = _pair_hs_target(w, nm, ps)
+    p = _pp(w, nm)
+    return (abs(_orbit_a(w, nm)[0] / aT - 1.0) > PAIR_BAND_SIZE
+            or orbit_err(w, *_xv(p), p.m, aT) > 2.0 * D_SHAPE)
+
 def target_a(w, nm):
     """The orbit size moon nm should have right now (see above); a single moon: its home distance."""
     if nm in PAIR:
         ps = pair_state(w)
         if ps is not None:
-            C, th, da, am, mA, mB, mu = ps
-            am_t = min(max(am, PAIR_A - LANE_TOL), PAIR_A + LANE_TOL)
-            lo = w.get("mode_c_lo", PAIR_C_LO)
-            hi = w.get("mode_c_hi", PAIR_C_HI)
-            C_t = min(max(C, lo + PAIR_AIM), hi - PAIR_AIM)
-            da_t = math.copysign(am_t * math.sqrt(max(0.0, 8.0 * mu / 3.0 * (C_t - _hs_f(th)))), da if da != 0.0 else 1.0)
-            return am_t + da_t * mB / (mA + mB) if nm == PAIR[0] else am_t - da_t * mA / (mA + mB)
+            aT = _pair_hs_target(w, nm, ps)
+            pe = pair_entry(w)
+            if pe is not None and pe[0] == "park" and pe[1] == nm:
+                aP = _orbit_a(w, PAIR[1] if nm == PAIR[0] else PAIR[0])[0]
+                return aP - PAIR_PARK if _orbit_a(w, nm)[0] < aP else aP + PAIR_PARK
+            return aT
     return w["home"].get(nm, 1.0)
+
+def lift_target(w, slot):
+    """The lift's transfer apocenter: the slot's home; a pair member whose partner is alive is caught on the parking
+    lane inside the horseshoe lane and joins it by the PAIR LANE ENTRY rule."""
+    if slot in PAIR and (PAIR[1] if slot == PAIR[0] else PAIR[0]) in w["ids"]:
+        return PAIR_A - PAIR_PARK
+    return w["home"].get(slot, 2.55)
 
 def _pair_sep(w):
     if not all(n in w["ids"] for n in PAIR):
@@ -886,9 +2520,95 @@ def _pair_sep(w):
     a, b = np.array(_pp(w, PAIR[0]).xyz), np.array(_pp(w, PAIR[1]).xyz)
     return float(np.linalg.norm(a - b))
 
+def pair_busy(w):
+    """PAIR GATE (2026-10-28): the horseshoe pair is inside its swap window (< PAIR_GATE_DEG apart): no fix / trim
+    pushes on either of them (a danger rescue ignores this)."""
+    ps = pair_state(w)
+    return ps is not None and ps[1] < math.radians(PAIR_GATE_DEG)
+
+def pair_over_budget(w):
+    """PAIR BUDGET (2026-10-28): the pair member to trim first (the fatter vs its design), or None."""
+    if not all(n in w["ids"] for n in PAIR) or not all(mass_target(n) for n in PAIR):
+        return None
+    if _pp(w, PAIR[0]).m + _pp(w, PAIR[1]).m <= PAIR_BUDGET:
+        return None
+    return max(PAIR, key=lambda n: _pp(w, n).m / mass_target(n))
+
+def _danger_moons(w):
+    """2026-11-05 (user: B lost twice in DUAL RING): the moons heading for the star -- the team's DANGER rule (periapsis
+    < DANGER_Q), minus a PLANNED dive (the feed impactor above Roche, the star mode's own moon in its sling). -> {nm: q}"""
+    out = {}
+    fdv = w.get("feed") or {}
+    st = w.get("star") or {}
+    for nm in w["ids"]:
+        if kind(nm) != "moon":
+            continue
+        if (nm == fdv.get("imp") and fdv.get("sub") in ("guide", "brake", "plunge", "oberth")):
+            continue
+        if w.get("mode") in STAR_KINDS and nm == st.get("moon", "C") and st.get("phase") not in ("hold", None):
+            continue
+        if nm == w.get("refill_catch") or nm == (w.get("farm") or {}).get("slot"):
+            continue
+        q = peri(w, nm)
+        if q < DANGER_Q:
+            out[nm] = q
+    return out
+
+def _pair_off(w):
+    """2026-11-05 (12:27 test: the pair's C sank to 1.13 in DUAL RING -- the team held C or trimmed, never fixed the
+    pair): the horseshoe out of its C band, judged away from the close pass, as the team's pair_off_start."""
+    ps = pair_state(w)
+    if ps is None or w.get("coast") or ps[1] <= math.radians(60.0) or pair_entry(w) is not None:
+        return False
+    return not (w.get("mode_c_lo", PAIR_C_LO) - PAIR_HYST <= ps[0] <= w.get("mode_c_hi", PAIR_C_HI) + PAIR_HYST)
+
+def _pair_fat(w):
+    """2026-11-05: a pair member above PAIR_FEED_WAIT x its design mass, or the horseshoe out of its C band (the retro
+    feed waits for the trim / the fix: a feed takes the team away and the pair collided, 12:16 test)."""
+    ps = pair_state(w)
+    if ps is not None and not (w.get("mode_c_lo", PAIR_C_LO) - PAIR_HYST <= ps[0] <= w.get("mode_c_hi", PAIR_C_HI) + PAIR_HYST):
+        return True
+    return any(n in w["ids"] and mass_target(n) and _pp(w, n).m > PAIR_FEED_WAIT * mass_target(n) for n in PAIR)
+
 def _mode_set(w, mode, target=None):
     """Change only the pair's TARGET BAND (and the coast flag); the world, bodies and clocks are untouched."""
     old = w.get("mode", MODE_NORMAL)
+    if mode in REMOVED_MODES:
+        w["log"].append(f"MODE {mode} was removed (2026-11-05) -- normal")
+        mode = MODE_NORMAL
+    star = w.get("star") or {}
+    if (old == MODE_POLAR and mode not in (MODE_POLAR, MODE_FREE) and w["sim"] is not None and "C" in w["ids"]
+            and _plane_n(w, "C") is not None and w.get("mode_resume") is None and not star.get("abort")):
+        if star.get("stage") == "unswing":
+            star["exit_to"] = mode
+            return
+        if (w.get("feed") or {}).get("retro"):
+            _feed_retro_end(w, "POLAR RING left")
+        _plane_set(w, "C", POLAR_UNSWING)
+        star.update(phase="hold", stage="unswing", t_stage=w["sim"].t, xfer=None, exit_to=mode, burn_hold=False,
+                    allow=True, dual=True)
+        w["mode_trim"] = None
+        w["team"].update(target="C", mode="star", cls="star", dir=None, t0=w["sim"].t, J=0.0, dm=0.0, prevS={})
+        w["log"].append(f"POLAR RING: C swings back into the ring plane (retrograde) first, then {mode}")
+        return
+    if (old in STAR_KINDS and mode not in STAR_KINDS + (MODE_FREE,) and w["sim"] is not None and "C" in w["ids"]
+            and w.get("mode_resume") is None and _cross(*_rel(w, "C"))[2] < 0.0 and not star.get("abort")):
+        if star.get("exit_to"):
+            star["exit_to"] = mode
+            return
+        if w.get("refill_catch") == "C":
+            w["refill_catch"] = None
+        star.update(phase="brake", sense=1.0, tz=-float(star.get("tz", 1.0)), deep=False, allow=False,
+                    last_check=-1e9, plan=None, exit_to=mode, dual=False, stage=None, a_hold=None)
+        w["star"] = star
+        w["team"].update(target="C", mode="star", cls="star", dir=None, t0=w["sim"].t, J=0.0, dm=0.0, prevS={})
+        w["log"].append(f"STAR SLING: C is retrograde -- one more sling to catch it PROGRADE, then {mode}")
+        return
+    if mode not in STAR_KINDS and w.get("mode_resume") is None:
+        w["retro"] = None
+        _plane_set(w, "C", None)
+    if mode == MODE_NORMAL and old in FORM_MODES and w["sim"] is not None:
+        mode = MODE_RETURN
     f = w.get("farm")
     if old == MODE_FARM and mode != MODE_FARM and f and f.get("nuke"):
         nm = f["nuke"]
@@ -903,17 +2623,29 @@ def _mode_set(w, mode, target=None):
     if mode == MODE_NORMAL:
         w["mode_c_lo"], w["mode_c_hi"] = PAIR_C_LO, PAIR_C_HI
         w["mode_seen"] = False
-    elif mode == MODE_SLING:
-        c = SLING_C_DEFAULT if target is None else min(SLING_C_MAX, max(SLING_C_MIN, target))
-        w["mode_target_c"] = c
-        w["mode_c_lo"], w["mode_c_hi"] = c - 0.10, c + 0.10
-        w["mode_seen"] = False
-    elif mode == MODE_RECOVER:
-        w["mode_c_lo"], w["mode_c_hi"] = PAIR_C_LO, PAIR_C_HI
-    elif mode == MODE_STAR:
-        w["retro_mass"] = None
+    elif mode in STAR_KINDS:
+        w["retro"] = None
         w["star"] = dict(phase="brake", allow=False, last_check=-1e9, plan=None,
-                         t0=w["sim"].t if w["sim"] is not None else 0.0)
+                         t0=w["sim"].t if w["sim"] is not None else 0.0,
+                         sense=-1.0, tz=1.0, n=0,
+                         dual=(mode in DUAL_KINDS), polar=(mode == MODE_POLAR), stage=None, a_hold=None)
+        _plane_set(w, "C", None)
+        if mode == MODE_POLAR:
+            w["polar_sense"] = None
+            _polar_sense_update(w)
+        if mode in DUAL_KINDS and w["sim"] is not None and "C" in w["ids"]:
+            r, v = _rel(w, "C")
+            if _cross(r, v)[2] < 0.0 and math.hypot(r[0], r[1]) >= STAR_FLAT_R:
+                w["retro"] = "C"
+                w["star"].update(phase="hold", allow=True, t_hold=w["sim"].t)
+                rf = float(w.get("ring_frac", 1.0))
+                share = float(w.get("ring_polar_dom" if mode == MODE_POLAR else "ring_retro", 0.0))
+                rescue = rf > 0.0 and share / rf >= DUAL_RESCUE_SHARE
+                w["star"]["swing_to"] = "keep"
+                _dual_stage(w, w["star"], ("swing" if mode == MODE_POLAR else "keep") if rescue else "plow")
+                w["log"].append(f"{HUD_NAMES[mode]}: C is retrograde already -- holding, no sling"
+                                + (f" (ring {100.0 * share / rf:.0f} % {'polar' if mode == MODE_POLAR else 'retrograde'}:"
+                                   f" straight to KEEP)" if rescue else ""))
         w["team"].update(target="C", mode="star", cls="star", dir=None,
                          t0=w["sim"].t if w["sim"] is not None else 0.0, J=0.0, dm=0.0, prevS={})
     elif mode == MODE_FARM:
@@ -923,7 +2655,7 @@ def _mode_set(w, mode, target=None):
             return
         if w["sim"] is None:
             return
-        w["farm"] = dict(phase="launch", slot=slot, t0=w["sim"].t, phi=_lift_phase(w, w["home"].get(slot, 2.55)),
+        w["farm"] = dict(phase="launch", slot=slot, t0=w["sim"].t, phi=_lift_phase(w, lift_target(w, slot)),
                          launcher=None, nuke=None)
         w["team"].update(target=None, mode=None, cls=None, dir=None, J=0.0, dm=0.0, prevS={})
     elif mode == MODE_ROSETTE:
@@ -931,18 +2663,33 @@ def _mode_set(w, mode, target=None):
             return
         w["rosette"] = dict(phase="drop", t0=w["sim"].t)
         w["team"].update(target=None, mode=None, cls=None, dir=None, J=0.0, dm=0.0, prevS={})
+    elif mode in TRACK_MODES:
+        if w["sim"] is None:
+            return
+        w["form"] = dict(kind=mode, t0=w["sim"].t, assign={}, lock=False, locks=0)
+        if mode == MODE_FREE:
+            if w.pop("free_resume", False) and w.get("free_goals"):
+                w["log"].append("FREE: resumed -- the stored goal orbits are kept")
+            else:
+                free_enter(w)
+        w["team"].update(target=None, mode=None, cls=None, dir=None, J=0.0, dm=0.0, prevS={})
+    if mode != MODE_FREE and (w.get("feed") or {}).get("free"):
+        _feed_free_end(w, f"FREE left for {mode} -- the feed is dropped")
+    if mode not in TRACK_MODES:
+        w["form"] = None
     if mode != MODE_FARM:
         w["farm"] = None
     if mode != MODE_ROSETTE:
         w["rosette"] = None
     w["mode"] = mode
     w["mode_t0"] = w["sim"].t if w["sim"] is not None else 0.0
-    if mode != MODE_STAR and w["team"].get("target") is not None:
+    if mode not in STAR_KINDS and w["team"].get("target") is not None:
         w["team"]["target"] = None
         w["team"]["mode"] = None
-    w["log"].append(f"MODE {old} -> {mode}" +
-                    (f", target C {w['mode_target_c']:.2f}" if mode == MODE_SLING else "")
+    w["log"].append(f"MODE {old} -> {mode}"
                     + (", brake C then catch retrograde" if mode == MODE_STAR else "")
+                    + (", ships hold the goal orbits (tracker)" if mode in FORM_MODES else "")
+                    + (", the tracker flies the moons home first" if mode == MODE_RETURN else "")
                     + (f", manual star lift for {w['farm']['slot']}" if mode == MODE_FARM else "")
                     + (", A lead / B,C at 120/240 deg" if mode == MODE_ROSETTE else ""))
 
@@ -950,9 +2697,14 @@ def _mode_update(w):
     """Remote mode state machine. Only the target band changes; the same integrator and ships do the work."""
     if w["sim"] is None:
         return
+    _feed_retro_check(w)
+    _ring_upkeep(w)
     mode = w.get("mode", MODE_NORMAL)
-    if mode == MODE_STAR:
+    if mode in STAR_KINDS:
         _star_update(w)
+        return
+    if mode in TRACK_MODES:
+        _form_update(w)
         return
     if mode == MODE_FARM:
         _farm_update(w)
@@ -966,24 +2718,157 @@ def _mode_update(w):
             w["log"].append("MODE aborted: a pair moon is gone")
             _mode_set(w, MODE_NORMAL)
         return
-    C, th = ps[0], ps[1]
-    sep = _pair_sep(w)
-    t = w["sim"].t
-    if mode == MODE_SLING:
-        if not w.get("coast") and sep < 0.90 and th < math.radians(45.0):
-            w["coast"] = True
-            w["log"].append(f"MODE slingshot: coasting through close pass (sep {sep:.3f}, "
-                            f"{math.degrees(th):.0f} deg)")
-        elif w.get("coast") and sep > 1.10 and th > math.radians(60.0):
-            w["coast"] = False
-            w["log"].append("MODE slingshot: pass done, corrections resume")
-    elif mode == MODE_RECOVER:
-        errs = [size_err(w, n) for n in PAIR if n in w["ids"]]
-        if w["mode_c_lo"] <= C <= w["mode_c_hi"] and errs and max(errs) < 3.0 * SIZE_TOL:
-            _mode_set(w, MODE_NORMAL)
-        elif t - w["mode_t0"] > SLING_RECOVER_TIMEOUT:
-            w["log"].append("MODE recover timed out; back to normal target")
-            _mode_set(w, MODE_NORMAL)
+
+UPKEEP_MODES = (MODE_ROSETTE, MODE_STAR) + DUAL_KINDS + TRACK_MODES
+PAUSE_MAX = 500.0
+RESUME_HOLD = 300.0
+RING_PAUSE = 0.15
+
+def _ring_upkeep(w):
+    """(2026-11-05 RETRO FEED, scope.md: DUAL RING no longer pauses -- the pause's NORMAL would flip C prograde; its
+    KEEP stage feeds the retrograde ring itself, _feed_retro_update.)
+    RING UPKEEP (2026-10-24 ~20:45, user OK "upkeep inside modes"): the ring drains all the time (~half in 500 su,
+    measured on the farm) and only normal mode's RING FEED refills it. A mode with the ring below RING_PAUSE (a knob) pauses:
+    back to normal, the feed runs, then the same mode is requested again -- after the feed is
+    done, or after PAUSE_MAX. A user / farm press cancels the pending resume (mode_press)."""
+    sim = w["sim"]
+    md = w.get("mode", MODE_NORMAL)
+    pz = w.get("mode_resume")
+    if pz is not None:
+        if w.get("feed") is not None:
+            pz["fed"] = True
+        elif md == MODE_NORMAL and not w.get("sys_req") and (pz["fed"] or sim.t - pz["t0"] > PAUSE_MAX):
+            w["mode_resume"] = None
+            w["resume_t"] = sim.t
+            w["sys_req"] = dict(want=pz["mode"], left=False)
+            if pz["mode"] == MODE_FREE:
+                w["free_resume"] = True
+            w["log"].append(f"UPKEEP: ring {'fed' if pz['fed'] else 'wait over'} (RING {w.get('ring_frac', 1.0) * 100:.0f} %)"
+                            f" -- back to {pz['mode']}")
+        return
+    if md in UPKEEP_MODES and w.get("mode_trim") is None \
+            and float(w.get("ring_frac", 1.0)) - float(w.get("ring_retro", 0.0)) < RING_PAUSE \
+            and md not in DUAL_KINDS \
+            and not (md == MODE_FREE and FREE_FEED) \
+            and sim.t - w.get("resume_t", -1e9) > RESUME_HOLD \
+            and not (md in STAR_KINDS and (w.get("star") or {}).get("phase") in ("plunge", "catch")):
+        w["mode_resume"] = dict(mode=md, t0=sim.t, fed=False)
+        w["sys_req"] = dict(want=MODE_NORMAL, left=False)
+        w["log"].append(f"UPKEEP: RING {w.get('ring_frac', 1.0) * 100:.0f} % -- {md} pauses for a ring feed")
+
+def _mode_upkeep(w):
+    """UPKEEP INSIDE MODES (scope.md 2026-10-24 ~20:30, user OK): a mode's moons sweep the ring (overtake A swings
+    across it, retrograde C plows it head-on) while the normal jobs are off. A moon above TRIM_HI x its design mass gets
+    the normal two-sided TRIM (both ships, beams head-on: the pushes cancel, the ablated mass goes back to the ring);
+    the formation waits and resumes when the team is done. Not during star sling's CATCH (C would fly off) or an
+    overtake pass. True while the team is trimming."""
+    md = w.get("mode", MODE_NORMAL)
+    tm = w["team"]
+    cur = w.get("mode_trim")
+    if md not in UPKEEP_MODES or w["sim"] is None:
+        w["mode_trim"] = None
+        return False
+    dz = _danger_moons(w)
+    if dz:
+        if cur is not None:
+            w["mode_trim"] = None
+            w["log"].append(f"UPKEEP yields: {min(dz, key=dz.get)} is heading for the star -- the team rescues it first")
+        return False
+    if cur is not None:
+        if cur in w["ids"] and tm.get("mode") == "trim" and tm.get("target") == cur:
+            if cur in PAIR and pair_busy(w):
+                w["mode_trim"] = None
+                tm.update(target=None, mode=None, cls=None, dir=None, J=0.0, dm=0.0, prevS={})
+                w["log"].append(f"UPKEEP pauses the trim of {cur}: the pair is inside its swap window "
+                                f"({math.degrees(pair_state(w)[1]):.0f} deg apart)")
+                return False
+            return True
+        w["mode_trim"] = None
+        tm.update(target=None, mode=None, cls=None, dir=None, J=0.0, dm=0.0, prevS={})
+        w["log"].append(f"UPKEEP done: {md} goes on")
+        return False
+    if md in STAR_KINDS and (w.get("star") or {}).get("phase") == "catch":
+        return False
+    if (w.get("feed") or {}).get("retro"):
+        return False
+    if (w.get("star") or {}).get("phase") == "refill":
+        return False
+    if md in DUAL_KINDS and (w.get("star") or {}).get("stage") == "keep" and (w.get("star") or {}).get("burn_hold"):
+        return False
+    if not all(sn in w["ids"] for sn in SHIPS):
+        return False
+    if md in DUAL_KINDS and _pair_off(w):
+        return False
+    if tm.get("mode") == "fix" and tm.get("target") in PAIR and tm.get("target") in w["ids"] \
+            and pair_over_budget(w) is None:
+        return False
+    dropped = w.get("trim_drop_t", {})
+    busy = pair_busy(w)
+    fat = [n for n in w["ids"] if kind(n) == "moon" and mass_target(n) and _pp(w, n).m > TRIM_HI * mass_target(n)
+           and w["sim"].t - dropped.get(n, -1e9) > TRIM_RETRY and not (busy and n in PAIR)]
+    sd = w.get("star") or {}
+    keep_fat = (sd.get("stage") == "keep" and sd.get("phase") == "hold" and sd.get("xfer") is None and "C" in w["ids"]
+                and mass_target("C") and _pp(w, "C").m > DUAL_KEEP_TRIM_HI * mass_target("C"))
+    if md in DUAL_KINDS and ((sd.get("stage") not in ("burn",) and not keep_fat) or sd.get("burn_hold")
+            or sd.get("stage") in ("swing", "unswing")):
+        fat = [n for n in fat if n != "C"]
+    over = None if busy else pair_over_budget(w)
+    if over is not None and w["sim"].t - dropped.get(over, -1e9) > TRIM_RETRY:
+        fat = [over]
+    if not fat:
+        return False
+    T = max(fat, key=lambda n: _pp(w, n).m / mass_target(n))
+    w["mode_trim"] = T
+    tm.update(target=T, mode="trim", cls="trim", dir=None, t0=w["sim"].t, J=0.0, dm=0.0, prevS={})
+    w["log"].append(f"UPKEEP in {md}: {T} at {_pp(w, T).m / mass_target(T) * 100:.0f} % of its design mass -- "
+                    f"trimming it back to {TRIM_LO * 100:.0f} %, the formation waits")
+    return True
+
+def _c_min_mass(w):
+    """C's demolition line: MIN_MASS normally, DUAL_C_MIN while DUAL RING holds it retrograde on purpose (2026-11-05)."""
+    return MIN_MASS
+
+def mode_press(w, kind):
+    """A button press, with the same guards as the pad: STAR SLING / DUAL RING start only from normal; normal, rosette
+    and the formations go through the sys_req path (back to normal first, then the new mode).
+    Used by the pad handlers and the farm's mode schedule (tools/ringbox_farm.py). 2026-11-05 MODE STRIP: a removed
+    mode (or the removed manual REFILL press) is only logged."""
+    m = w.get("mode", MODE_NORMAL)
+    if w.get("mode_resume") is not None:
+        w["log"].append(f"UPKEEP: {w['mode_resume']['mode']} will not resume (button pressed)")
+        w["mode_resume"] = None
+    if kind in DUAL_KINDS and m == MODE_STAR:
+        _mode_set(w, kind)
+    elif kind in STAR_KINDS:
+        if m != MODE_NORMAL:
+            w["log"].append("STAR SLING: button ignored -- press NORMAL first")
+        elif "C" not in w["ids"]:
+            w["log"].append("STAR SLING: C is gone -- nothing to brake")
+        else:
+            _mode_set(w, kind)
+    elif kind == MODE_FREE:
+        if m in (MODE_FARM, MODE_RETURN):
+            w["log"].append(f"FREE: waiting -- {m} is running")
+            w["sys_req"] = dict(want=kind, left=True)
+        else:
+            w["sys_req"] = None
+            _mode_set(w, kind)
+    elif kind == MODE_FARM:
+        w["log"].append("REFILL: no manual button any more (2026-11-05) -- the ships refill on their own")
+    elif kind in REMOVED_MODES:
+        w["log"].append(f"MODE {kind}: removed (2026-11-05 MODE STRIP) -- button ignored")
+    elif kind in (MODE_NORMAL, MODE_ROSETTE) + FORM_MODES:
+        w["sys_req"] = dict(want=kind, left=False)
+        w["log"].append(f"MODE request -> {kind}")
+
+def _ovt_state(w):
+    """(phi, da): A's angle ahead of B round the star (wrapped, rad) and a_A - a_B (osculating). (Kept 2026-11-05: the
+    normal mode's PAIR LANE ENTRY reads it via _pair_opening.)"""
+    st = w["sim"].particles[0]
+    ra = np.array(_pp(w, PAIR[0]).xyz) - np.array(st.xyz)
+    rb = np.array(_pp(w, PAIR[1]).xyz) - np.array(st.xyz)
+    phi = (math.atan2(ra[1], ra[0]) - math.atan2(rb[1], rb[0]) + math.pi) % (2.0 * math.pi) - math.pi
+    return phi, _orbit_a(w, PAIR[0])[0] - _orbit_a(w, PAIR[1])[0]
 
 def _farm_update(w):
     """REFILL state machine: launch (ship 0 holds the circular star station) -> shot (nuke in flight) -> hand the new
@@ -1044,9 +2929,476 @@ def _rosette_update(w):
         w["log"].append("ROSETTE: timed out; back to normal")
         _mode_set(w, MODE_NORMAL)
 
-def _star_kin(w):
-    """C's state relative to the star + the local prograde tangent."""
-    p = _pp(w, "C")
+def _wrap(a):
+    return (a + math.pi) % (2.0 * math.pi) - math.pi
+
+FREE_A_MIN_Q, FREE_A_MAX_Q = 0.45, 3.3
+FREE_E_MAX = 0.6
+FREE_RATE_A, FREE_RATE_E = 0.30, 0.15
+FREE_RATE_I, FREE_RATE_N = 30.0, 60.0
+FREE_STEP_W = 15.0
+FREE_PAIR_DA, FREE_PAIR_DEG, FREE_PAIR_E = 0.04, 2.0, 0.03
+FREE_RATIOS = (1/4, 1/3, 2/5, 1/2, 3/5, 2/3, 3/4, 1.0, 4/3, 3/2, 5/3, 2.0, 5/2, 3.0, 4.0)
+FREE_SEL = ("A", "B", "AB", "C")
+FREE_DZ = 0.15
+FREE_SNAP_TOL = 0.025
+FREE_EXIT_HOLD = 1.0
+
+def _forms(w, kind):
+    """The goal table of formation `kind` ({} for none): FORMS, or the user's goals in FREE."""
+    if kind == MODE_FREE:
+        return w.get("free_goals") or {}
+    return FORMS.get(kind, {})
+
+def _osc_goal(w, nm):
+    """Moon nm's current osculating orbit as a goal [a, e, i, node, periapsis] (degrees, _form_frame's convention)."""
+    r, v = _rel(w, nm)
+    mu = float(w["sim"].particles[0].m + _pp(w, nm).m)
+    rn = max(float(np.linalg.norm(r)), 1e-9)
+    inv_a = 2.0 / rn - float(v @ v) / mu
+    a = 1.0 / inv_a if inv_a > 1e-9 else FREE_A_MAX_Q
+    hv = _cross(r, v)
+    n = hv / max(float(np.linalg.norm(hv)), 1e-12)
+    i = math.degrees(math.acos(max(-1.0, min(1.0, float(n[2])))))
+    si = math.sqrt(max(0.0, 1.0 - float(n[2]) ** 2))
+    O = math.atan2(float(n[0]), -float(n[1])) if si > 1e-3 else 0.0
+    l = np.array([math.cos(O), math.sin(O), 0.0])
+    ev = _cross(v, hv) / mu - r / rn
+    e = float(np.linalg.norm(ev))
+    om = math.degrees(math.atan2(float(ev @ _cross(n, l)), float(ev @ l))) if e > 1e-3 else 0.0
+    return _free_clamp([a, e, i, math.degrees(O) % 360.0, om % 360.0])
+
+def _free_clamp(g):
+    a, e, i, O, om = (float(x) for x in g)
+    e = min(max(e, 0.0), FREE_E_MAX)
+    a = min(max(a, FREE_A_MIN_Q / (1.0 - e)), FREE_A_MAX_Q / (1.0 + e))
+    return [a, e, min(max(i, 0.0), 180.0), O % 360.0, om % 360.0]
+
+def _free_paired(w):
+    """Do A's and B's goals sit on top of each other (-> horseshoe pair)?"""
+    fg = w.get("free_goals") or {}
+    gA, gB = fg.get("A"), fg.get("B")
+    if gA is None or gB is None:
+        return False
+    if abs(gA[0] - gB[0]) > FREE_PAIR_DA * 0.5 * (gA[0] + gB[0]) or max(gA[1], gB[1]) > FREE_PAIR_E:
+        return False
+    nA, nB = _form_frame(tuple(gA))[2], _form_frame(tuple(gB))[2]
+    return float(nA @ nB) >= math.cos(math.radians(FREE_PAIR_DEG))
+
+def _free_goal_eff(w, nm, g):
+    """The goal the tracker flies: the user's, or for a paired A / B the shared plane on its horseshoe lane."""
+    g = tuple(g)
+    if nm in PAIR and _free_paired(w):
+        ps = pair_state(w)
+        fg = w["free_goals"]
+        am = 0.5 * (fg["A"][0] + fg["B"][0])
+        if ps is not None:
+            C, th, da, _, mA, mB, mu = ps
+            lo, hi = PAIR_C_LO, PAIR_C_HI
+            C_t = min(max(C, lo + PAIR_AIM), hi - PAIR_AIM)
+            da_t = math.copysign(am * math.sqrt(max(0.0, 8.0 * mu / 3.0 * (C_t - _hs_f(th)))), da if da != 0.0 else 1.0)
+            a = am + da_t * mB / (mA + mB) if nm == PAIR[0] else am - da_t * mA / (mA + mB)
+        else:
+            a = am
+        gA = fg["A"]
+        return (a, 0.0, gA[2], gA[3], 0.0)
+    return g
+
+def free_enter(w):
+    """Entering FREE: every moon's goal = its current orbit (nothing moves); A / B close together start as one pair."""
+    fg = {nm: _osc_goal(w, nm) for nm in ("A", "B", "C") if nm in w["ids"]}
+    if "A" in fg and "B" in fg:
+        gA, gB = fg["A"], fg["B"]
+        nA, nB = _form_frame(tuple(gA))[2], _form_frame(tuple(gB))[2]
+        if abs(gA[0] - gB[0]) < 0.15 and float(nA @ nB) > math.cos(math.radians(10.0)):
+            am = 0.5 * (gA[0] + gB[0])
+            fg["A"] = _free_clamp([am, 0.0, gA[2], gA[3], 0.0])
+            fg["B"] = list(fg["A"])
+    w["free_goals"] = fg
+    w["free_map"] = True
+    w["free_sel"] = w.get("free_sel") if w.get("free_sel") in FREE_SEL else "AB"
+    w["log"].append("FREE: goals = the current orbits -- " + ", ".join(
+        f"{nm} a {g[0]:.2f} e {g[1]:.2f} i {g[2]:.0f}" for nm, g in fg.items())
+        + (" (A+B paired)" if _free_paired(w) else ""))
+
+def _free_ref(w, sel):
+    """The reference moon of the period-ratio snap: C for A / B / the pair, A for C."""
+    return "A" if sel == "C" else "C"
+
+def _free_ratio(w, sel):
+    fg = w.get("free_goals") or {}
+    me, ref = fg.get(sel[0]), fg.get(_free_ref(w, sel))
+    if me is None or ref is None:
+        return None
+    return (me[0] / ref[0]) ** 1.5
+
+def free_cycle(w, step=1):
+    """Next / previous selection (A -> B -> A+B -> C) among the live moons."""
+    fg = w.get("free_goals") or {}
+    live = [s_ for s_ in FREE_SEL if all(n in fg for n in s_)]
+    if not live:
+        return
+    sel = w.get("free_sel", "AB")
+    k = live.index(sel) if sel in live else 0
+    w["free_sel"] = live[(k + step) % len(live)]
+    w["log"].append(f"FREE: editing {'A+B' if w['free_sel'] == 'AB' else w['free_sel']}")
+
+def free_apply(w, da=0.0, de=0.0, di=0.0, dn=0.0, snap=0, dw=0.0, reset=False, snap_near=False):
+    """Change the selected goal (shared by the Xbox sticks and the phone's touch): deltas in a / e / deg, snap = +-1 to
+    the next whole-number period ratio, snap_near = onto the nearest ratio if within FREE_SNAP_TOL (a released drag)."""
+    fg = w.get("free_goals")
+    if not fg:
+        return
+    sel = w.get("free_sel", "AB")
+    names = [n for n in (("A", "B") if sel == "AB" else (sel,)) if n in fg]
+    if not names:
+        return
+    g = list(fg[names[0]])
+    if reset:
+        g = [g[0], 0.0, 0.0, 0.0, 0.0]
+    g[0] += da
+    g[1] += de
+    g[2] += di
+    g[3] += dn
+    g[4] += dw
+    ref = fg.get(_free_ref(w, sel))
+    snapped = False
+    if ref is not None and (snap or snap_near):
+        P = (g[0] / ref[0]) ** 1.5
+        if snap:
+            cand = [q for q in FREE_RATIOS if (q > P * 1.001 if snap > 0 else q < P * 0.999)]
+            q = (min(cand) if snap > 0 else max(cand)) if cand else None
+        else:
+            q = min(FREE_RATIOS, key=lambda q_: abs(q_ / P - 1.0))
+            q = q if abs(q / P - 1.0) <= FREE_SNAP_TOL else None
+        if q is not None:
+            g[0] = ref[0] * q ** (2.0 / 3.0)
+            snapped = True
+    g = _free_clamp(g)
+    for n in names:
+        fg[n] = list(g)
+    if sel in ("A", "B") and "A" in fg and "B" in fg:
+        other = "B" if sel == "A" else "A"
+        go = fg[other]
+        no, nm_ = _form_frame(tuple(go))[2], _form_frame(tuple(g))[2]
+        if (abs(g[0] - go[0]) < FREE_PAIR_DA * go[0] and float(no @ nm_) > math.cos(math.radians(FREE_PAIR_DEG))
+                and g[1] < FREE_PAIR_E and go[1] < FREE_PAIR_E and not _free_paired(w)):
+            fg[sel] = list(go)
+    w["free_t_edit"] = w["sim"].t
+    if snap or dw or reset or snapped:
+        r = _free_ratio(w, sel)
+        w["log"].append(f"FREE: {'A+B' if sel == 'AB' else sel} a {g[0]:.2f} e {g[1]:.2f} i {g[2]:.0f} node {g[3]:.0f} "
+                        f"peri {g[4]:.0f}" + (f" (period {r:.3f} x {_free_ref(w, sel)})" if r else ""))
+
+FREE_CHIPS = ("A", "B", "C", "AB", "ROUND", "RES", "MENU")
+FREE_CHIP_H = 16.0
+RES_RATIOS = ((1, 1), (2, 1), (3, 2), (3, 1), (4, 3), (5, 3), (5, 2), (5, 4), (4, 1))
+RES_W_ORDER = 0.02
+RES_MIN_SEP = 0.18
+RES_MAX_CHANGE = 0.35
+
+def free_chip_rect(canvas, i):
+    """Canvas px (x0, y0, x1, y1) of chip i in the row above the BIG map (the same maths as minimap_hud.glsl)."""
+    x0, y0, W, H = _hud_rect(canvas, True)
+    un = W / 120.0
+    cw = W / len(FREE_CHIPS)
+    yb = y0 + H + un
+    return x0 + i * cw + 0.6 * un, yb, x0 + (i + 1) * cw - 0.6 * un, yb + FREE_CHIP_H * un
+
+def free_chip_at(canvas, xy):
+    """The chip under a tap (canvas px, y up), or None."""
+    for i, nm in enumerate(FREE_CHIPS):
+        a, b, c, d = free_chip_rect(canvas, i)
+        if a <= xy[0] <= c and b <= xy[1] <= d:
+            return nm
+    return None
+
+def free_chip(w, nm):
+    """A chip tap: select a moon (A / B / C / AB while paired), ROUND = the selection to a circle, RES = resonate."""
+    fg = w.get("free_goals") or {}
+    if nm in ("A", "B", "C"):
+        if nm in fg:
+            w["free_sel"] = nm
+    elif nm == "AB":
+        if _free_paired(w) or ("A" in fg and "B" in fg):
+            w["free_sel"] = "AB"
+    elif nm == "ROUND":
+        sel = w.get("free_sel", "AB")
+        for n in (("A", "B") if sel == "AB" else (sel,)):
+            if n in fg:
+                fg[n] = _free_clamp([fg[n][0], 0.0, fg[n][2], fg[n][3], fg[n][4]])
+        w["free_t_edit"] = w["sim"].t
+        w["log"].append(f"FREE: {'A+B' if sel == 'AB' else sel} round (e 0)")
+    elif nm == "RES":
+        free_resonate(w)
+    elif nm == "MENU":
+        hud_menu_toggle(w)
+
+def free_resonate(w):
+    """RESONATE (user 2026-11-12): keep every goal's tilt, node, stretch and periapsis; move only the SIZES, as little as
+    possible, so every pair of moons sits on a low-order period ratio (RES_RATIOS). A paired A+B counts as one body (1:1).
+    One body keeps its size (each is tried); the others take the ratio to it that best trades size change against order;
+    candidates with two orbits closer than RES_MIN_SEP or a size moved more than RES_MAX_CHANGE are skipped."""
+    fg = w.get("free_goals") or {}
+    groups = []
+    if _free_paired(w) and "A" in fg and "B" in fg:
+        groups.append(("A", "B"))
+    else:
+        groups += [(n,) for n in ("A", "B") if n in fg]
+    if "C" in fg:
+        groups.append(("C",))
+    if len(groups) < 2:
+        w["log"].append("FREE: RESONATE needs two orbits")
+        return
+    a0 = [float(fg[g[0]][0]) for g in groups]
+    rats = [p / q for p, q in RES_RATIOS] + [q / p for p, q in RES_RATIOS if p != q]
+    order = {}
+    for p, q in RES_RATIOS:
+        order[p / q] = order[q / p] = p + q - 2
+
+    def ratio_order(x):
+        best = None
+        for p in range(1, 7):
+            for q in range(1, 7):
+                if abs(p / q - x) < 1e-6 and (best is None or p + q < best):
+                    best = p + q
+        return None if best is None else best - 2
+
+    best = None
+    for ref in range(len(groups)):
+        opts = []
+        for k in range(len(groups)):
+            if k == ref:
+                opts.append([(a0[k], 0.0, None)])
+                continue
+            cand = []
+            for P in rats:
+                ak = a0[ref] * P ** (2.0 / 3.0)
+                ch = abs(ak / a0[k] - 1.0)
+                if ch <= RES_MAX_CHANGE:
+                    cand.append((ak, ch, P))
+            opts.append(sorted(cand, key=lambda c: c[1])[:5])
+        def combos(i):
+            if i == len(opts):
+                yield []
+                return
+            for o in opts[i]:
+                for rest in combos(i + 1):
+                    yield [o] + rest
+        for combo in combos(0):
+            sizes = [c[0] for c in combo]
+            if any(abs(sizes[i] - sizes[j]) < RES_MIN_SEP for i in range(len(sizes)) for j in range(i + 1, len(sizes))):
+                continue
+            score, ok = sum(c[1] for c in combo), True
+            for i in range(len(sizes)):
+                for j in range(i + 1, len(sizes)):
+                    o = ratio_order((sizes[j] / sizes[i]) ** 1.5)
+                    if o is None:
+                        ok = False
+                        break
+                    score += RES_W_ORDER * o
+                if not ok:
+                    break
+            if ok and (best is None or score < best[0]):
+                best = (score, sizes)
+    if best is None:
+        w["log"].append("FREE: RESONATE found no close resonant setup (sizes would move > "
+                        f"{RES_MAX_CHANGE * 100:.0f} % or orbits meet)")
+        return
+    sizes = best[1]
+    for g, a in zip(groups, sizes):
+        for n in g:
+            old = fg[n]
+            fg[n] = _free_clamp([a, old[1], old[2], old[3], old[4]])
+    w["free_t_edit"] = w["sim"].t
+    lbl = ["+".join(g) for g in groups]
+    pairs = []
+    for i in range(len(groups)):
+        for j in range(i + 1, len(groups)):
+            x = (sizes[j] / sizes[i]) ** 1.5
+            pq = min(((p, q) for p in range(1, 7) for q in range(1, 7) if abs(p / q - x) < 1e-6), key=sum)
+            pairs.append(f"{lbl[j]}:{lbl[i]} {pq[0]}:{pq[1]}")
+    w["log"].append("FREE: RESONATE -- " + ", ".join(pairs) + " | sizes " +
+                    ", ".join(f"{l} {a:.2f}" for l, a in zip(lbl, sizes)))
+
+def free_input(w, xb, edges, dt):
+    """The Xbox controller edits the selected goal (scope.md FREE MODE binds). edges = set of pressed buttons."""
+    if not w.get("free_goals"):
+        return
+    if "rb" in edges or "lb" in edges:
+        free_cycle(w, 1 if "rb" in edges else -1)
+    dz = lambda v: 0.0 if abs(v) < FREE_DZ else float(v)
+    ls, rs = (xb.get("ls") or [0.0, 0.0]), (xb.get("rs") or [0.0, 0.0])
+    lx, ly, rx, ry = dz(ls[0]), -dz(ls[1]), dz(rs[0]), -dz(rs[1])
+    snap = 1 if "hat_up" in edges else -1 if "hat_down" in edges else 0
+    dw = FREE_STEP_W * (("hat_right" in edges) - ("hat_left" in edges))
+    reset = "y" in edges
+    if not (lx or ly or rx or ry or snap or dw or reset):
+        return
+    free_apply(w, da=FREE_RATE_A * ly * dt, de=FREE_RATE_E * lx * dt, di=FREE_RATE_I * ry * dt,
+               dn=FREE_RATE_N * rx * dt, snap=snap, dw=dw, reset=reset)
+
+def _free_hud_text(w):
+    """FREE: three 20-char lines -- mode + selection + pair, the selected goal's a / e / tilt, node + period ratio."""
+    fg = w.get("free_goals") or {}
+    sel = w.get("free_sel", "AB")
+    f = w.get("form") or {}
+    l1 = f"FREE {'A+B' if sel == 'AB' else sel}" + (" SHOE" if _free_paired(w) else "") + (" LOCK" if f.get("lock") else "")
+    g = fg.get(sel[0])
+    if g is None:
+        return [l1, "-", "-"]
+    l2 = f"A{g[0]:.2f} E{g[1]:.2f} I{g[2]:3.0f}"
+    r = _free_ratio(w, sel)
+    l3 = f"N{g[3]:3.0f} W{g[4]:3.0f}" + (f" {_free_ref(w, sel)}{r:5.2f}" if r else "")
+    return [l1, l2, l3]
+
+def _form_frame(g):
+    """Goal conic -> (periapsis dir p, q = n x p, plane normal n). Inclination > 90 deg = retrograde."""
+    i, O, om = (math.radians(x) for x in g[2:5])
+    n = np.array([math.sin(i) * math.sin(O), -math.sin(i) * math.cos(O), math.cos(i)])
+    l = np.array([math.cos(O), math.sin(O), 0.0])
+    p = math.cos(om) * l + math.sin(om) * _cross(n, l)
+    return p, _cross(n, p), n
+
+def _form_M(w, nm, g):
+    """Mean anomaly of moon nm measured on goal conic g (its position projected into the goal plane)."""
+    p, q, _ = _form_frame(g)
+    r, _ = _rel(w, nm)
+    nu, e = math.atan2(float(r @ q), float(r @ p)), g[1]
+    E = 2.0 * math.atan2(math.sqrt(1.0 - e) * math.sin(0.5 * nu), math.sqrt(1.0 + e) * math.cos(0.5 * nu))
+    return E - e * math.sin(E)
+
+def _form_goal(w, nm, kind=None):
+    """-> (goal conic, phase error in rad along the motion or None) of moon nm in formation `kind` (None, None = free)."""
+    kind = kind or w.get("mode")
+    g = _forms(w, kind).get(nm)
+    if g is None or nm not in w["ids"] or w["sim"] is None:
+        return None, None
+    if kind == MODE_FREE:
+        return _free_goal_eff(w, nm, g), None
+    if g == "home":
+        g = (w["home"].get(nm, PAIR_A), 0.0, 0.0, 0.0, 0.0)
+        if nm == "B" and "A" in w["ids"]:
+            return g, _wrap(_form_M(w, "B", g) - _form_M(w, "A", g) - math.pi)
+        return g, None
+    if kind == MODE_WEAVE and nm in WEAVE_PHASE and "A" in w["ids"]:
+        return g, _wrap(_form_M(w, nm, g) - _form_M(w, "A", FORMS[kind]["A"]) - math.radians(WEAVE_PHASE[nm]))
+    return g, None
+
+def _form_need(w, nm, base=False):
+    """The velocity change moon nm needs toward its goal conic -> (vector, phase error). base: the goal itself (the
+    trainers' score), without the phasing offset of the orbit size."""
+    g, ph = _form_goal(w, nm)
+    if g is None:
+        return None, None
+    a, e = g[0], g[1]
+    if ph is not None and not base:
+        a *= 1.0 + max(-FORM_R_OFF, min(FORM_R_OFF, FORM_K_PH * ph))
+    p, q, _ = _form_frame(g)
+    r, v = _rel(w, nm)
+    mu = float(w["sim"].particles[0].m + _pp(w, nm).m)
+    nu = math.atan2(float(r @ q), float(r @ p))
+    sl = a * (1.0 - e * e)
+    X = sl / (1.0 + e * math.cos(nu)) * (math.cos(nu) * p + math.sin(nu) * q)
+    V = (-math.sin(nu) * p + (e + math.cos(nu)) * q)
+    rn = max(float(np.linalg.norm(r)), 1e-9)
+    V *= math.sqrt(mu * max(2.0 / rn - 1.0 / a, 0.0)) / max(float(np.linalg.norm(V)), 1e-12)
+    return V + _clip(FORM_K_POS * (X - r), FORM_VR_MAX) - v, ph
+
+def _form_update(w):
+    """Formation bookkeeping: abort when no goaled moon is left; log LOCK / lost."""
+    f, kind = w.get("form"), w.get("mode")
+    goaled = [nm for nm in _forms(w, kind) if nm in w["ids"]]
+    if f is None or not goaled:
+        w["log"].append(f"FORMATION {kind}: no goaled moon left -- back to normal")
+        _mode_set(w, MODE_NORMAL)
+        return
+    ev, pv = 0.0, 0.0
+    for nm in goaled:
+        err, ph = _form_need(w, nm, base=True)
+        ev, pv = max(ev, float(np.linalg.norm(err))), max(pv, abs(ph) if ph is not None else 0.0)
+    f["err"], f["ph"] = ev, pv
+    if kind == MODE_RETURN:
+        t = w["sim"].t - f["t0"]
+        if (ev < 1.5 * FORM_LOCK_V and pv < RETURN_PH) or t > RETURN_MAX:
+            w["log"].append(f"RETURN {'done' if t <= RETURN_MAX else 'timed out'} after {t:.0f} su "
+                            f"(speed error {ev:.3f}, B {math.degrees(pv):.0f} deg off opposite A) -- normal")
+            _mode_set(w, MODE_NORMAL)
+        return
+    if not f["lock"] and ev < FORM_LOCK_V and pv < FORM_LOCK_PH:
+        f["lock"], f["locks"] = True, f["locks"] + 1
+        w["log"].append(f"FORMATION {kind} LOCK #{f['locks']} after {w['sim'].t - f['t0']:.0f} su "
+                        f"(worst speed error {ev:.3f}, phase {math.degrees(pv):.1f} deg)")
+    elif f["lock"] and (ev > 3.0 * FORM_LOCK_V or pv > 3.0 * FORM_LOCK_PH):
+        f["lock"] = False
+        w["log"].append(f"FORMATION {kind} lost the lock (speed error {ev:.3f}, phase {math.degrees(pv):.1f} deg)")
+
+def _form_step(w, h):
+    """Two ships, up to three goaled moons: each ship serves the moon that is furthest off (hysteresis FORM_SWAP);
+    the BRAIN may put the ships on moon k (FIX k) or hold every beam (HOLD). A second ship on the same moon waits on its
+    far side without firing."""
+    f, kind = w.get("form"), w.get("mode")
+    if f is None:
+        return
+    needs = {}
+    for nm in _forms(w, kind):
+        if nm in w["ids"]:
+            needs[nm] = _form_need(w, nm)[0]
+    en = {nm: float(np.linalg.norm(e)) for nm, e in needs.items()}
+    bj = w.get("brain_job")
+    hold = bj is not None and bj[0] == "hold"
+    pri = bj[1] if bj is not None and bj[0] == "fix" and bj[1] in en else None
+    order = sorted(en, key=lambda n: -en[n])
+    if pri is not None:
+        order.remove(pri)
+        order.insert(0, pri)
+    ships = [sn for sn in SHIPS if sn in w["ids"]]
+    asg = f["assign"]
+    cur = [asg.get(sn) if asg.get(sn) in en else None for sn in ships]
+    for u in order[:len(ships)]:
+        if u in cur:
+            continue
+        free = [i for i, c in enumerate(cur) if c is None or cur.count(c) > 1]
+        if free:
+            cur[free[0]] = u
+            continue
+        if cur:
+            i = min(range(len(cur)), key=lambda k: en[cur[k]] if cur[k] != pri else 1e9)
+            if u == pri or en[u] > FORM_SWAP * en[cur[i]] + 1e-3:
+                cur[i] = u
+    for i, c in enumerate(cur):
+        if c is None and order:
+            cur[i] = order[0]
+    seen = set()
+    for sn, T in zip(ships, cur):
+        asg[sn] = T
+        s = w["ships"][sn]
+        if T is None:
+            s["laser"], s["beam"] = False, None
+            continue
+        dup = T in seen
+        seen.add(T)
+        if hold or dup:
+            _, vT = _rel(w, T)
+            d0 = vT / max(float(np.linalg.norm(vT)), 1e-9) * (-1.0 if dup else 1.0)
+            _beam_follow(w, h, sn, T, np.zeros(3), d0=d0, fire=False)
+            continue
+        fire = en[T] > (OVT_FIRE_OFF if s["laser"] else OVT_FIRE_ON)
+        dv = _clip(needs[T] * (h / FORM_TAU), FORM_DV_LIMIT)
+        _, vT = _rel(w, T)
+        want = needs[T] + vT
+        vn, wn = float(np.linalg.norm(vT)), float(np.linalg.norm(want))
+        if vn > 1e-6 and wn > 1e-6 and float(vT @ want) < FORM_TURN_COS * vn * wn:
+            k = _cross(vT, want)
+            if float(np.linalg.norm(k)) < 1e-9 * vn * wn:
+                k = _cross(vT, np.array([0.0, 0.0, 1.0]))
+            dv = _rot(vT, k / max(float(np.linalg.norm(k)), 1e-12), FORM_DV_LIMIT / vn) - vT
+            fire = True
+        _beam_follow(w, h, sn, T, dv, fire=fire)
+
+def _star_kin(w, nm="C"):
+    """The slung moon's (default C) state relative to the star + the local prograde tangent."""
+    p = _pp(w, nm)
     st = w["sim"].particles[0]
     r = np.array(p.xyz) - np.array(st.xyz)
     v = np.array(p.vxyz) - np.array(st.vxyz)
@@ -1055,68 +3407,100 @@ def _star_kin(w):
     th /= max(float(np.linalg.norm(th)), 1e-9)
     return p, st, r, v, rn, math.sqrt(st.m / rn), th, float(_cross(r, v)[2])
 
-def _star_need(w):
-    """The velocity change C needs in the current STAR_SLING phase (brake / catch / retrograde hold)."""
-    p, st, r, v, rn, vc, th, _ = _star_kin(w)
-    phase = w.get("star", {}).get("phase", "brake")
+def _star_target(w, phase, r, v, rn, vc, th, base=False):
+    """C's wanted velocity (star frame) in a STAR SLING phase. brake: STAR_F x circular, tilted STAR_TILT (THE DUNK);
+    catch / hold: retrograde with the energy of the normal C orbit (a = 2.55) -- in-plane only while C is inside
+    STAR_FLAT_R (its vertical speed is left alone: it stays off the ring plane), flat beyond."""
+    star = w.get("star") or {}
+    sense = float(star.get("sense", -1.0))
     if phase == "brake":
-        target = th * (STAR_F * vc)
-    else:
-        a_t = target_a(w, "C")
-        vt = math.sqrt(max(2.0 / rn - 1.0 / a_t, 0.0))
-        target = -th * vt
+        f = (knob_base("STAR_F") if base else STAR_F) * vc
+        return th * (-sense * f * math.cos(STAR_TILT)) + np.array([0.0, 0.0, f * math.sin(STAR_TILT) * star.get("tz", 1.0)])
+    a_hold = (star.get("a_hold") or STAR_HOLD_A) if sense < 0.0 else w["home"].get("C", 2.55)
+    vt = math.sqrt(max(2.0 / rn - 1.0 / a_hold, 0.0))
+    n_pl = _plane_n(w, star.get("moon", "C"))
+    if n_pl is not None:
+        t = _plane_tangent(n_pl, r) * vt
+        vn_ = float(np.linalg.norm(v))
+        if star.get("stage") in ("swing", "unswing") and vn_ > 1e-6:
+            cosang = float(v @ t) / (vn_ * float(np.linalg.norm(t)) + 1e-12)
+            ang = math.acos(max(-1.0, min(1.0, cosang)))
+            if ang > POLAR_SWING_MIN:
+                k = _cross(v, t)
+                if float(np.linalg.norm(k)) < 1e-9 * vn_:
+                    k = _cross(v, r)
+                k /= max(float(np.linalg.norm(k)), 1e-12)
+                th_ = min(ang, POLAR_SWING_STEP)
+                return _rot(v, k, th_) / math.cos(th_)
+        elif star.get("dual") and star.get("xfer") is not None:
+            rh = r / max(rn, 1e-9)
+            t = t + rh * float(v @ rh)
+        t = t - n_pl * (float(r @ n_pl) / POLAR_PLANE_TAU)
+        return t
+    t = th * (sense * vt)
+    if math.hypot(r[0], r[1]) < STAR_FLAT_R:
+        t[2] = float(v[2])
+    if star.get("dual") and star.get("xfer") is not None:
+        rh = r / max(rn, 1e-9)
+        t = t + rh * float(v @ rh)
+    return t
+
+def _star_need(w, base=False):
+    """The velocity change C needs in the current STAR_SLING phase (brake / catch / retrograde hold).
+    base: with the rule STAR_F (the trainers' GOAL), not a policy's current one."""
+    star = w.get("star") or {}
+    p, st, r, v, rn, vc, th, _ = _star_kin(w, star.get("moon", "C"))
+    phase = star.get("phase", "brake")
+    target = _star_target(w, phase, r, v, rn, vc, th, base)
     err = target - v
     n = float(np.linalg.norm(err))
     return err, (err / n if n > 1e-9 else np.zeros(3)), "now"
 
-def _star_path_plan(w, f=None):
-    """Dry-run the brake on a COPY of the sim. None if C would hit the star/tide or A/B; else the outbound state.
-    `f` is the fraction of circular speed left after the brake (default STAR_F)."""
+def _star_path_plan(w, f=None, nm_s="C"):
+    """2026-10-24 (user: calculate, never simulate): is the plunge after the brake clear? By formula: the periapsis of
+    C's braked orbit must stay outside STAR_MIN_R, and where C crosses A's / B's distance from the star (Kepler's
+    equation) A and B -- read off their own orbits at those moments -- must not be there. None if blocked, else
+    dict(minr, dt) (dt = time until C is back out at 2.5)."""
     sim = w["sim"]
-    if sim is None or "C" not in w["ids"]:
+    if sim is None or nm_s not in w["ids"]:
         return None
     f = STAR_F if f is None else f
-    try:
-        sim2 = sim.copy()
-    except Exception:
-        return None
-    sim2.collision = "none"
-    k = w["ids"].index("C")
-    p2 = sim2.particles[k]
-    st2 = sim2.particles[0]
-    r = np.array(p2.xyz) - np.array(st2.xyz)
+    mu = float(sim.particles[0].m)
+    r, _ = _rel(w, nm_s)
     rn = max(float(np.linalg.norm(r)), 1e-9)
     th = np.array([-r[1], r[0], 0.0]) / max(math.hypot(r[0], r[1]), 1e-9)
-    vc = math.sqrt(st2.m / rn)
-    p2.vx, p2.vy, p2.vz = (float(st2.vx + th[0] * f * vc), float(st2.vy + th[1] * f * vc),
-                            float(st2.vz + th[2] * f * vc))
-    t0 = sim2.t
-    minr = 9.9
-    for _ in range(int(60.0 / 0.01)):
-        sim2.integrate(sim2.t + 0.01)
-        p2 = sim2.particles[k]
-        st = sim2.particles[0]
-        rr = np.array(p2.xyz) - np.array(st.xyz)
-        vv = np.array(p2.vxyz) - np.array(st.vxyz)
-        rn = float(np.linalg.norm(rr))
-        minr = min(minr, rn)
-        if minr < STAR_MIN_R:
-            return None
-        for nm in ("A", "B"):
-            if nm not in w["ids"]:
-                continue
-            j = w["ids"].index(nm)
-            q = sim2.particles[j]
-            d = float(np.linalg.norm(np.array(q.xyz) - np.array(p2.xyz)))
-            if d < q.r + p2.r + 0.03:
+    fv = f * math.sqrt(mu / rn)
+    star = w.get("star") or {}
+    v = (th * (-float(star.get("sense", -1.0)) * fv * math.cos(STAR_TILT))
+         + np.array([0.0, 0.0, fv * math.sin(STAR_TILT) * star.get("tz", 1.0)]))
+    q = kepler.periapsis(r, v, mu)
+    if q < STAR_MIN_R:
+        return None
+    el = kepler.elements(r, v, mu)
+    if el is None:
+        return None
+    back = (2.0 * math.pi / el[3]) if rn <= 2.5 else (kepler.crossing_times(r, v, mu, 2.5, 60.0) or [60.0])[-1]
+    rc = _pp(w, nm_s).r
+    for nm in ("A", "B", "C", FEED_SLOT):
+        if nm == nm_s or nm not in w["ids"]:
+            continue
+        ra, va = _rel(w, nm)
+        R = float(np.linalg.norm(ra))
+        for t in kepler.crossing_times(r, v, mu, R, back):
+            xc, _ = kepler.propagate(r, v, t, mu)
+            xa, _ = kepler.propagate(ra, va, t, mu)
+            if float(np.linalg.norm(xc - xa)) < _pp(w, nm).r + rc + 0.03 + 0.05:
                 return None
-        if rn > 2.50 and float(rr @ vv) > 0.0:
-            return dict(pos=np.array(p2.xyz), vel=vv, dt=sim2.t - t0, minr=minr)
-    return None
+    return dict(minr=q, dt=back)
 
 def _star_update(w):
     """STAR_SLING phase machine. Runs after the ships have flown/fired; changes only the target/phase."""
     if w["sim"] is None:
+        return
+    sd = w.get("star") or {}
+    if w.get("mode") in DUAL_KINDS and sd.get("dual") and not sd.get("exit_to") and (
+            "C" not in w["ids"] or sd.get("phase") == "refill"):
+        _dual_refill(w, sd)
         return
     if "C" not in w["ids"]:
         w["log"].append("STAR SLING aborted: C is gone")
@@ -1126,6 +3510,15 @@ def _star_update(w):
     star = w.setdefault("star", dict(phase="brake", allow=False, last_check=-1e9, plan=None, t0=w["sim"].t))
     phase = star.get("phase", "brake")
     t = w["sim"].t
+    m0 = (w.get("mass0") or {}).get("C")
+    demo_open = t >= w.get("demo_ok_t", DEMO_COOL) and float(w.get("ring_frac", 1.0)) < DEMO_ROOM
+    if m0 and demo_open and p.m < _c_min_mass(w) * m0:
+        ex = star.get("exit_to") or MODE_NORMAL
+        w["log"].append(f"STAR SLING aborted in {phase}: C is down to {100.0 * p.m / m0:.0f} % of its mass "
+                        f"(demolition line {100.0 * MIN_MASS:.0f} %) -- {ex}, C left as it is")
+        star["abort"] = True
+        _mode_set(w, ex)
+        return
     if phase == "brake":
         if t - star.get("last_check", -1e9) >= STAR_ARM_EVERY:
             star["last_check"] = t
@@ -1136,7 +3529,7 @@ def _star_update(w):
             star["allow"] = allow
             if plan is not None:
                 star["plan"] = plan
-        target = th * (STAR_F * vc)
+        target = _star_target(w, "brake", r, v, rn, vc, th)
         if float(np.linalg.norm(target - v)) < STAR_BRAKE_TOL:
             star["phase"] = "plunge"
             star["allow"] = False
@@ -1145,26 +3538,246 @@ def _star_update(w):
             w["log"].append(f"STAR SLING: brake done at r {rn:.2f}, C goes in (path check "
                             f"{'clear' if star.get('plan') else 'not stored'})")
     elif phase == "plunge":
-        if rn > 1.0 and float(r @ v) > 0.0:
+        if rn < 1.2:
+            star["deep"] = True
+        if star.get("deep") and rn > 1.0 and float(r @ v) > 0.0:
             star["phase"] = "catch"
             star["allow"] = True
             w["team"].update(target="C", mode="star", cls="star", dir=None, t0=t, J=0.0, dm=0.0, prevS={})
             w["log"].append(f"STAR SLING: C outbound at r {rn:.2f}; CATCH phase")
     elif phase == "catch":
-        a_t = target_a(w, "C")
-        vt = math.sqrt(max(2.0 / rn - 1.0 / a_t, 0.0))
-        target = -th * vt
-        if Lz < 0.0 and float(np.linalg.norm(target - v)) < STAR_CATCH_TOL:
-            w["retro_mass"] = p.m
+        target = _star_target(w, "catch", r, v, rn, vc, th)
+        sense = float(star.get("sense", -1.0))
+        if (Lz * sense > 0.0 and float(np.linalg.norm(target - v)) < STAR_CATCH_TOL
+                and math.hypot(r[0], r[1]) >= STAR_FLAT_R):
+            w["retro"] = "C" if sense < 0.0 else None
             star["phase"] = "hold"
             star["allow"] = True
+            star["t_hold"] = t
             w["team"].update(target="C", mode="star", cls="star", dir=None, t0=t, J=0.0, dm=0.0, prevS={})
-            w["log"].append(f"STAR SLING: C caught retrograde at r {rn:.2f} (Lz {Lz:+.3f}); HOLDING the backwards orbit")
+            word = "retrograde" if sense < 0.0 else "prograde"
+            w["log"].append(f"STAR SLING: C caught {word} at r {rn:.2f} (Lz {Lz:+.3f}); HOLDING the {word} orbit")
+            if star.get("dual") and sense < 0.0:
+                _dual_stage(w, star, "plow")
+            if star.get("exit_to") and sense > 0.0:
+                ex = star.pop("exit_to")
+                w["log"].append(f"STAR SLING: C is prograde again -> {ex}")
+                _mode_set(w, ex)
+                return
+    elif phase == "hold" and star.get("dual"):
+        _dual_update(w, star, p, r, v, rn, st.m, t)
+
+def _dual_refill(w, star):
+    """2026-11-05 RETRO REFILL (user): C lost while DUAL RING is on -> the mode stays; the team lifts a NEW C RETROGRADE
+    (the retro feed's backwards lift: w["farm"] with retro=True, flown by _farm_step, gated by RETRO LIFTS vs THE PAIR),
+    catches it at the top of its transfer on 2.55 (the apocenter catch, C in w["retro"]), then KEEP."""
+    sim = w["sim"]
+    t = sim.t
+    if star.get("phase") != "refill":
+        if (w.get("feed") or {}).get("retro"):
+            _feed_retro_end(w, "C was lost")
+        star.update(phase="refill", stage=None, xfer=None, allow=False, burn_hold=False, sense=-1.0)
+        w["retro"] = "C"
+        _plane_set(w, "C", _polar_n(w) if star.get("polar") else None)
+        w["mode_trim"] = None
+        w["refill_catch"] = None
+        w["farm"] = None
+        w["team"].update(target=None, mode=None, cls=None, dir=None, J=0.0, dm=0.0, prevS={})
+        w["log"].append(f"DUAL RING: C is lost -- lifting a NEW C {_dual_word(w)} onto 2.55 (DUAL RING stays on)")
+    f = w.get("farm")
+    if "C" in w["ids"]:
+        if f is not None and f.get("slot") == "C":
+            w["farm"] = None
+            w["refill_catch"] = "C"
+            w["team"].update(target="C", mode="fix", cls="shape", dir=None, t0=t, J=0.0, dm=0.0, prevS={})
+            r_, v_ = _rel(w, "C")
+            w["log"].append(f"DUAL RING: new C lifted (Lz {float(_cross(r_, v_)[2]):+.3f}) -- catching it {_dual_word(w)} at 2.55")
+        elif not w.get("refill_catch"):
+            r_, v_ = _rel(w, "C")
+            star.update(phase="hold", allow=True, t_hold=t, sense=-1.0, dual=True)
+            w["team"].update(target="C", mode="star", cls="star", dir=None, t0=t, J=0.0, dm=0.0, prevS={})
+            w["log"].append(f"DUAL RING: new C caught {_dual_word(w)} (Lz {float(_cross(r_, v_)[2]):+.3f}, a "
+                            f"{_orbit_a(w, 'C')[0]:.2f}) -- KEEP")
+            _dual_stage(w, star, "keep")
+        return
+    if f is None:
+        w["farm"] = dict(phase="launch", slot="C", t0=t, phi=_lift_phase(w, lift_target(w, "C"), -1.0, n_pl=_plane_n(w, "C")),
+                         launcher=None, nuke=None, retro=True)
+    elif f.get("phase") == "shot" and f.get("nuke") not in w["ids"]:
+        w["log"].append("DUAL RING: the refill charge did not lift a C -- trying again")
+        w["farm"] = None
+    elif t - f["t0"] > FARM_TIMEOUT:
+        nm = f.get("nuke")
+        if nm in w["ids"]:
+            w["nukes"].pop(nm, None)
+            sim.remove(w["ids"].index(nm))
+            w["ids"].remove(nm)
+        w["log"].append(f"DUAL RING: the refill lift timed out ({FARM_TIMEOUT:.0f} su) -- trying again")
+        w["farm"] = None
+
+def _dual_goto(w, star, lane):
+    """DUAL RING lane change: a Hohmann half-ellipse from C's radius to the lane (a = the mean; _star_target leaves the
+    radial speed alone while star["xfer"] is set); arriving within DUAL_LIFT_TOL the plain hold rounds it there."""
+    rn = float(np.linalg.norm(_rel(w, "C")[0]))
+    star["xfer"] = float(lane)
+    star["t_xfer"] = w["sim"].t
+    star["a_hold"] = 0.5 * (rn + float(lane))
+
+def _dual_stage(w, star, stage, lane=None):
+    """DUAL RING (2026-11-04): enter a stage of the hold; plow lanes / the burn lane are reached by _dual_goto."""
+    star["stage"] = stage
+    star["t_stage"] = w["sim"].t
+    star["burn_hold"] = False
+    if stage == "plow":
+        star["lane_i"] = 0 if lane is None else lane
+        star["m_mark"], star["t_mark"] = None, w["sim"].t
+        _dual_goto(w, star, DUAL_PLOW_LANES[star["lane_i"]])
+    elif stage == "lift":
+        _dual_goto(w, star, DUAL_BURN_A)
+    elif stage == "keep":
+        _dual_goto(w, star, DUAL_KEEP_A)
+    elif stage == "swing":
+        star["xfer"] = None
+        star["a_hold"] = star.get("a_hold") or DUAL_BURN_A
+        star["y_last"] = None
+    else:
+        star["xfer"], star["a_hold"] = None, DUAL_BURN_A
+    w["log"].append(f"{HUD_NAMES.get(w.get('mode'), 'DUAL RING')}: {stage.upper()} "
+                    f"(lane {star['xfer'] if star.get('xfer') is not None else star['a_hold']:.2f}; "
+                    f"prograde {100.0 * (w.get('ring_frac', 1.0) - w.get('ring_retro', 0.0) - w.get('ring_polar', 0.0)):.0f} %, "
+                    f"retro {100.0 * w.get('ring_retro', 0.0):.0f} %, polar {100.0 * w.get('ring_polar', 0.0):.0f} %"
+                    + (f"; polar plane: prograde {100.0 * w.get('ring_polar_pro', 0.0):.0f} %, retrograde "
+                       f"{100.0 * w.get('ring_polar_ret', 0.0):.0f} %, sense {_polar_word(w)}"
+                       if w.get("mode") == MODE_POLAR else "") + ")")
+
+def _dual_update(w, star, p, r, v, rn, mu, t):
+    """DUAL RING stage machine, inside the star sling's HOLD (C retrograde). PLOW (user 11-04: "shove C right through the
+    middle of it"): C is held head-on on DUAL_PLOW_LANES, outer lane first, one lane inward whenever a lane stops feeding
+    it (DUAL_STALL_*), until DUAL_FAT x its design mass, the last lane is swept, or the prograde share is below
+    DUAL_INNER_MIN. LIFT: lane change to the burn lane; BURN: the UPKEEP trim (the only stage that trims C) ablates it
+    down to TRIM_LO, the mass leaving retrograde -- the trim's recoil walking C off the lane pauses it for a re-lift.
+    KEEP: hold at the burn lane; the retro share under DUAL_SHARE -> PLOW again."""
+    stage = star.get("stage") or "plow"
+    mt = mass_target("C") or p.m
+    ratio = p.m / mt
+    pro = float(w.get("ring_frac", 1.0)) - float(w.get("ring_retro", 0.0))
+    retro = float(w.get("ring_retro", 0.0))
+    a_now = 1.0 / max(2.0 / rn - float(v @ v) / mu, 1e-6)
+    vr = float(v @ r) / max(rn, 1e-9)
+    xf = star.get("xfer")
+    if stage == "keep":
+        _feed_retro_update(w, start=xf is None)
+    if xf is not None:
+        if abs(rn - xf) < DUAL_LIFT_TOL:
+            star["xfer"], star["a_hold"] = None, xf
+            star["t_arrive"] = t
+        elif t - star.get("t_xfer", t) > DUAL_XFER_MAX:
+            w["log"].append(f"DUAL RING: lane change to {xf:.2f} overdue (C at r {rn:.2f}) -- re-issued")
+            _dual_goto(w, star, xf)
+        return
+    if stage == "plow":
+        if star.get("m_mark") is None:
+            star["m_mark"], star["t_mark"] = p.m, t
+        done = ratio >= DUAL_FAT or pro < DUAL_INNER_MIN
+        if not done and t - star["t_mark"] > DUAL_STALL_T:
+            stalled = (p.m - star["m_mark"]) < DUAL_STALL_DM * mt
+            star["m_mark"], star["t_mark"] = p.m, t
+            if stalled:
+                if star.get("lane_i", 0) + 1 < len(DUAL_PLOW_LANES):
+                    star["lane_i"] += 1
+                    star["m_mark"] = None
+                    w["log"].append(f"DUAL RING: lane {DUAL_PLOW_LANES[star['lane_i'] - 1]:.2f} swept (C {100.0 * ratio:.0f} %) "
+                                    f"-- plowing lane {DUAL_PLOW_LANES[star['lane_i']]:.2f}")
+                    _dual_goto(w, star, DUAL_PLOW_LANES[star["lane_i"]])
+                else:
+                    done = ratio >= TRIM_HI + 0.5
+        if done:
+            w["log"].append(f"DUAL RING: plow done, C at {100.0 * ratio:.0f} % of its design mass (prograde "
+                            f"{100.0 * pro:.0f} %) -- lifting it to the burn lane")
+            _dual_stage(w, star, "lift")
+    elif stage == "lift":
+        if abs(a_now - DUAL_BURN_A) < DUAL_LIFT_TOL and abs(vr) < DUAL_CIRC_VR:
+            if star.get("polar") and _plane_n(w, "C") is None:
+                star["swing_to"] = "burn"
+                _dual_stage(w, star, "swing")
+            else:
+                _dual_stage(w, star, "burn")
+        elif abs(rn - DUAL_BURN_A) > 3.0 * DUAL_LIFT_TOL and t - star.get("t_arrive", t) > 30.0:
+            _dual_goto(w, star, DUAL_BURN_A)
+    elif stage in ("swing", "unswing"):
+        n_t = POLAR_UNSWING if stage == "unswing" else _polar_n(w)
+        if _plane_n(w, "C") is None:
+            y_last = star.get("y_last")
+            star["y_last"] = float(r[1])
+            if y_last is not None and (y_last <= 0.0) != (float(r[1]) <= 0.0):
+                _plane_set(w, "C", n_t)
+                w["log"].append(f"POLAR RING: C at the node (x {r[0]:+.2f}) -- swinging its orbit into the polar plane "
+                                f"({100.0 * ratio:.0f} % of its design mass; the turn ablates ~9 %)")
+            return
+        if _plane_align(_plane_n(w, "C"), r, v) > math.cos(POLAR_ALIGN) and abs(vr) < 3.0 * DUAL_CIRC_VR:
+            if stage == "unswing":
+                _plane_set(w, "C", None)
+                star["stage"] = None
+                ex = star.pop("exit_to", MODE_NORMAL)
+                w["log"].append(f"POLAR RING: C is back in the ring plane, retrograde (Lz {float(_cross(r, v)[2]):+.3f}) -> {ex}")
+                _mode_set(w, ex)
+                return
+            nxt = star.get("swing_to") or "burn"
+            if w.get("polar_sense") is None:
+                w["polar_sense"] = 1 if float(_cross(r, v) @ POLAR_N) >= 0.0 else -1
+            w["log"].append(f"POLAR RING: C is in the polar plane (orbit a {a_now:.2f}, "
+                            f"{100.0 * ratio:.0f} % of its design mass, {_polar_word(w)}) -- {nxt.upper()}")
+            _dual_stage(w, star, nxt)
+        elif t - star.get("t_stage", t) > 3.0 * DUAL_XFER_MAX:
+            w["log"].append(f"POLAR RING: the {stage} is taking long (align {_plane_align(_plane_n(w, 'C'), r, v):.2f}, "
+                            f"{t - star.get('t_stage', t):.0f} su) -- still turning")
+            star["t_stage"] = t
+    elif stage == "burn":
+        off = abs(a_now - DUAL_BURN_A)
+        if w.get("mode_trim") is None and ratio <= TRIM_HI:
+            _dual_stage(w, star, "keep")
+        elif off <= DUAL_BURN_DRIFT and not star.get("burn_hold") and off > DUAL_BURN_HOLD_HI:
+            star["burn_hold"] = True
+            star["n_hold"] = star.get("n_hold", 0) + 1
+            if w.get("mode_trim") == "C":
+                w["mode_trim"] = None
+                w["team"].update(target=None, mode=None, cls=None, dir=None, J=0.0, dm=0.0, prevS={})
+        elif star.get("burn_hold") and off < DUAL_BURN_HOLD_LO and abs(vr) < DUAL_CIRC_VR:
+            star["burn_hold"] = False
+        elif off > DUAL_BURN_DRIFT:
+            if w.get("mode_trim") == "C":
+                w["mode_trim"] = None
+                w["team"].update(target=None, mode=None, cls=None, dir=None, J=0.0, dm=0.0, prevS={})
+            w["log"].append(f"DUAL RING: burn paused at {100.0 * ratio:.0f} % -- C drifted to a {a_now:.2f}, re-lifting")
+            star["burn_hold"] = False
+            _dual_stage(w, star, "lift")
+    elif stage == "keep":
+        pass
+        n_hold = float(np.linalg.norm(_star_need(w)[0]))
+        if not star.get("burn_hold") and n_hold > DUAL_FEED_C_HI and (w.get("feed") or {}).get("retro") is None:
+            star["burn_hold"] = True
+            star["n_hold"] = star.get("n_hold", 0) + 1
+            if w.get("mode_trim") is not None:
+                w["mode_trim"] = None
+                w["team"].update(target=None, mode=None, cls=None, dir=None, J=0.0, dm=0.0, prevS={})
+        elif star.get("burn_hold") and n_hold < DUAL_FEED_C_LO:
+            star["burn_hold"] = False
+
+def _retro_set(w):
+    """The moons flown RETROGRADE on purpose (w["retro"]: None, one name, or a list -- 2026-10-28 SWAP SHOE)."""
+    r = w.get("retro")
+    return set() if not r else {r} if isinstance(r, str) else set(r)
 
 def size_err(w, nm):
     """|a - a_target| / a_target (the pair's dance depends on its distances to a fraction of a percent)."""
     a, _ = _orbit_a(w, nm)
     return abs(a / target_a(w, nm) - 1.0)
+
+def _is_retro(w, m_self):
+    """Is the moon with this (current) mass the one the star sling caught RETROGRADE? Identity by NAME (2026-10-28:
+    the old exact-mass match died at the first swept grain, so the team fought the retrograde C mid-sling and, on
+    the switch to normal, reversed it by ablation at r 2.8 -> C left the system; phone loss window 04:12)."""
+    return any(nm in w["ids"] and abs(_pp(w, nm).m - m_self) < 1e-12 for nm in _retro_set(w))
 
 def orbit_err(w, x, v, m_self, a_home):
     """How far a body's ORBIT is from home, as a speed: D = v_home * sqrt((da/2a)^2 + (e/2)^2 + tilt^2) (the classic
@@ -1183,9 +3796,9 @@ def orbit_err(w, x, v, m_self, a_home):
     hn = max(float(np.linalg.norm(hv)), 1e-12)
     ev = _cross(u, hv) / mu - r / rn
     term_e = 0.5 * float(np.linalg.norm(ev))
-    retro = w.get("retro_mass")
-    sign = -1.0 if retro is not None and abs(m_self - retro) < 1e-12 else 1.0
-    term_i = math.sqrt(max(0.0, 2.0 * (1.0 - sign * hv[2] / hn)))
+    sign = -1.0 if _is_retro(w, m_self) else 1.0
+    n_pl = _plane_n_mass(w, m_self)
+    term_i = math.sqrt(max(0.0, 2.0 * (1.0 - (sign * hv[2] if n_pl is None else float(hv @ n_pl)) / hn)))
     return math.sqrt(mu / a_home) * math.sqrt(term_a * term_a + term_e * term_e + term_i * term_i)
 
 def _err_grad(w, x, v, m, ah):
@@ -1262,12 +3875,413 @@ def _rel(w, nm):
     x, v = _xv(_pp(w, nm))
     return x - xs, v - vs
 
+def _f_now(r, u, mu):
+    """True anomaly now and the eccentricity vector (None for a near-circular orbit)."""
+    rn = float(np.linalg.norm(r))
+    hv = _cross(r, u)
+    ev = _cross(u, hv) / mu - r / rn
+    e = float(np.linalg.norm(ev))
+    if e < 1e-6:
+        return 0.0, None
+    c = max(-1.0, min(1.0, float(ev @ r) / (e * rn)))
+    f = math.acos(c)
+    return (f if float(r @ u) >= 0.0 else 2.0 * math.pi - f), ev
+
+def _t_to_f(a, e, f0, f1, mu):
+    """Time from true anomaly f0 to f1 on a bound orbit (forward; Kepler's equation)."""
+    def M(f):
+        E = 2.0 * math.atan2(math.sqrt(1.0 - e) * math.sin(f / 2.0), math.sqrt(1.0 + e) * math.cos(f / 2.0))
+        return E - e * math.sin(E)
+    n = math.sqrt(mu / a ** 3)
+    return ((M(f1) - M(f0)) % (2.0 * math.pi)) / n
+
+def _planned_fix(w, T):
+    """-> (need, next, "now") for the planned orbit fix, or None to leave it to the greedy push.
+    Every burn has the same target, the home orbit's rule: velocity IN THE RING PLANE, along the orbit, at the speed
+    that makes the burn point an apsis whose other apsis is the home radius. Only WHERE it burns is chosen: (1) tilted
+    -> the next node (one burn fixes tilt + shape: NASA's combined plane change); (2) in the plane -> the cheaper apsis,
+    or right now when that costs at most GUIDE_NOW x the apsis burn; the second burn is then the other apsis, at home
+    (= circularise). The burn vector at the point comes from two-body propagation (kepler.propagate: math, no second
+    simulation), so the ships are in place before it starts; it fires only with both ships set."""
+    p = _pp(w, T)
+    r, u = _rel(w, T)
+    mu = float(w["sim"].particles[0].m) + p.m
+    rn = float(np.linalg.norm(r))
+    R = target_a(w, T)
+    sense = -1.0 if _is_retro(w, p.m) else 1.0
+    hv = _cross(r, u)
+    hn = float(np.linalg.norm(hv))
+    inv_a = 2.0 / rn - float(u @ u) / mu
+    if inv_a <= 0.0 or hn < 1e-12 or sense * hv[2] <= 0.0:
+        return None
+    a = 1.0 / inv_a
+    f, ev = _f_now(r, u, mu)
+    e = 0.0 if ev is None else float(np.linalg.norm(ev))
+    if e > GUIDE_E_MAX or a * (1.0 - e) < 0.5 * R:
+        return None
+    period = 2.0 * math.pi * math.sqrt(a ** 3 / mu)
+    F2 = 2.0 * F_LASER
+    zh = np.array([0.0, 0.0, 1.0])
+    g = w.setdefault("guide", {}).setdefault(T, {})
+    tm = w["team"]
+    done = 0.2 * D_SHAPE
+
+    def need_at(rv, uv):
+        """The home rule's velocity at (rv, uv) minus the velocity there."""
+        rr = float(np.linalg.norm(rv))
+        tq = _cross(zh, rv)
+        tq = sense * tq / max(float(np.linalg.norm(tq)), 1e-12)
+        return tq * math.sqrt(mu * max(2.0 / rr - 2.0 / (rr + R), 0.0)) - uv
+
+    def ready(dirn):
+        """Both ships on the burn side, inside the "now" beam rule: attitude first, then the burn (10-26 A/B: a burn
+        opened before the ships were there delivered nothing)."""
+        xT = np.array(p.xyz)
+        dh = dirn / max(float(np.linalg.norm(dirn)), 1e-12)
+        for sn in SHIPS:
+            if sn not in w["ids"]:
+                g["why"] = f"{sn} gone"
+                return False
+            d = xT - np.array(_pp(w, sn).xyz)
+            dn = float(np.linalg.norm(d))
+            if dn > 1.3 * D_STAND or float(d @ dh) < FIRE_COS_NOW * dn:
+                g["why"] = (f"{sn} {dn:.2f} from the moon, "
+                            f"{math.degrees(math.acos(max(-1.0, min(1.0, float(d @ dh) / max(dn, 1e-12))))):.0f} deg off the push")
+                return False
+        return True
+
+    def close():
+        if g.get("on"):
+            dvd = (tm.get("J", 0.0) - g.get("J0", 0.0)) / p.m
+            w["log"].append(f"GUIDANCE {T}: burn at {g['what']} done, delivered dv {dvd:.4f} of planned {g['dv0']:.4f} "
+                            f"({w['sim'].t - g['t0']:.2f} su)")
+            g.update(on=False, spent=True)
+
+    def burn(pt, dt_to, what, rule=None):
+        rule = rule or need_at
+        now = w["sim"].t
+        tb = now + dt_to if dt_to <= 0.5 * period else now - (period - dt_to)
+        if g.get("on"):
+            tb = g["tb"]
+        elif g.get("pt") != pt or abs(tb - g.get("tb", -1e9)) > 0.25 * period:
+            g.clear()
+            g.update(pt=pt)
+        if not g.get("on"):
+            g["tb"] = tb
+        need = rule(r, u)
+        needn = float(np.linalg.norm(need))
+        ahead = tb - now
+        if ahead > 1e-6:
+            rb, ub = kepler.propagate(r, u, ahead, mu)
+            nxt = rule(np.asarray(rb), np.asarray(ub))
+        else:
+            nxt = need
+        H = g["half"] if g.get("on") else max(0.5 * needn * p.m / F2, 0.01 * period)
+        if pt in ("here", "one"):
+            H = max(H, 0.05 * period)
+        late = H if g.get("on") else max(H, GUIDE_LATE * period)
+        inwin = -H <= now - tb <= late if pt not in ("here", "one") else now - tb <= H
+        if inwin and needn > done and not g.get("spent") and (g.get("on") or ready(need)):
+            if not g.get("on"):
+                g.update(on=True, half=H, dv0=needn, J0=tm.get("J", 0.0), t0=now, what=what)
+                w["log"].append(f"GUIDANCE {T}: burn at {what} (r {rn:.3f}), planned dv {needn:.4f}")
+            return need, need, "now"
+        close()
+        if not g.get("on") and not g.get("spent") and g.get("why") and now - tb > late:
+            w["log"].append(f"GUIDANCE {T}: burn at {what} skipped -- ships not set ({g['why']})")
+            g["spent"] = True
+        return np.zeros(3), nxt, "now"
+
+    tilt = math.acos(max(-1.0, min(1.0, sense * hv[2] / hn)))
+    if math.sqrt(mu / R) * tilt > GUIDE_TILT * D_SHAPE:
+        nv = _cross(zh, hv)
+        nn = float(np.linalg.norm(nv))
+        if nn < 1e-12:
+            return None
+        ref = ev / e if ev is not None else r / rn
+        best = None
+        for sgn in (1.0, -1.0):
+            dirn = sgn * nv / nn
+            fn = math.atan2(float(_cross(ref, dirn) @ (hv / hn)), float(ref @ dirn)) % (2.0 * math.pi)
+            if ev is not None:
+                dt = (_t_to_f(a, e, f, fn, mu))
+            else:
+                dt = ((fn - math.atan2(float(_cross(ref, r / rn) @ (hv / hn)), float(ref @ (r / rn)))) % (2.0 * math.pi)) / (hn / (rn * rn))
+            if best is None or dt < best[0]:
+                best = (dt, sgn)
+        return burn(f"node{int(best[1])}", best[0], "the node")
+
+    def cost(r1):
+        """(first burn at apsis r1, its total with the circularisation at the home radius)"""
+        v1 = math.sqrt(mu * (2.0 / r1 - 1.0 / a))
+        a2 = 0.5 * (r1 + R)
+        d1 = abs(math.sqrt(mu * (2.0 / r1 - 1.0 / a2)) - v1)
+        return d1, d1 + abs(math.sqrt(mu / R) - math.sqrt(mu * (2.0 / R - 1.0 / a2)))
+    def one_burn(rv, uv):
+        """SINGLE CORRECTION: the home SIZE right now (vis-viva for a = home), along the orbit in the ring plane; the
+        roundness left over is |R - r| / R. Done in one burn when that lands inside the tolerance (NASA: one
+        correction when it is enough)."""
+        rr = float(np.linalg.norm(rv))
+        tq = _cross(zh, rv)
+        tq = sense * tq / max(float(np.linalg.norm(tq)), 1e-12)
+        return tq * math.sqrt(mu * max(2.0 / rr - 1.0 / R, 0.0)) - uv
+    used = w.setdefault("guide_here", {})
+    if g.get("pt") == "one" and g.get("on"):
+        return burn("one", 0.0, "its position (one burn)", one_burn)
+    xa, va = _xv(p)
+    one = one_burn(r, u)
+    if (used.get(T) != tm.get("t0") and orbit_err(w, xa, va + one, p.m, R) < 0.7 * D_SHAPE
+            and float(np.linalg.norm(one)) > done):
+        if g.get("pt") != "one":
+            used[T] = tm.get("t0")
+        return burn("one", 0.0, "its position (one burn)", one_burn)
+    if ev is None or e < 1e-3:
+        return burn("here", 0.0, "its position")
+    rp, ra = a * (1.0 - e), a * (1.0 + e)
+    (dp, cp), (da, ca) = cost(rp), cost(ra)
+    if dp < done:
+        apo = True
+    elif da < done:
+        apo = False
+    elif g.get("pt") in ("peri", "apo"):
+        apo = (ca < 0.9 * cp) if g["pt"] == "peri" else not (cp < 0.9 * ca)
+    else:
+        apo = ca < cp
+    d1 = da if apo else dp
+    now_dv = float(np.linalg.norm(need_at(r, u)))
+    if g.get("pt") == "here" and g.get("on"):
+        return burn("here", 0.0, "its position")
+    if used.get(T) != tm.get("t0") and d1 >= done and done <= now_dv <= GUIDE_NOW * d1:
+        if g.get("pt") != "here":
+            used[T] = tm.get("t0")
+        return burn("here", 0.0, "its position")
+    return burn("apo" if apo else "peri", _t_to_f(a, e, f, math.pi if apo else 0.0, mu),
+                "apoapsis" if apo else "periapsis")
+
+def _ql_elements(r, u, mu, sense):
+    """(a, e, i, theta, u_lat, omega, h, p, rn) with i measured from the ring plane in the target sense."""
+    rn = float(np.linalg.norm(r))
+    hv = _cross(r, u)
+    hn = float(np.linalg.norm(hv))
+    a = 1.0 / (2.0 / rn - float(u @ u) / mu)
+    ev = _cross(u, hv) / mu - r / rn
+    e = float(np.linalg.norm(ev))
+    i = math.acos(max(-1.0, min(1.0, sense * hv[2] / hn)))
+    nv = _cross(np.array([0.0, 0.0, 1.0]) * sense, hv)
+    nn = float(np.linalg.norm(nv))
+    hh = hv / hn
+    ref = nv / nn if nn > 1e-12 else np.array([1.0, 0.0, 0.0])
+    u_lat = math.atan2(float(_cross(ref, r / rn) @ hh), float(ref @ (r / rn)))
+    if e > 1e-9:
+        th = math.atan2(float(_cross(ev / e, r / rn) @ hh), float(ev / e @ (r / rn)))
+        om = math.atan2(float(_cross(ref, ev / e) @ hh), float(ref @ (ev / e)))
+    else:
+        th, om = u_lat, 0.0
+    return a, e, i, th, u_lat, om, hn, hn * hn / mu, rn
+
+def _ql_Q(a, e, i, om, aT, mu, f, rpmin):
+    """pyqlaw's Keplerian quotient Q over (a, e, i) with targets (aT, 0, 0)."""
+    e = max(e, 1e-6)
+    p = a * (1.0 - e * e)
+    h = math.sqrt(max(a * mu * (1.0 - e * e), 1e-30))
+    adot = 2.0 * f * math.sqrt(a ** 3 * (1.0 + e) / (mu * (1.0 - e)))
+    edot = 2.0 * p * f / h
+    idot = p * f / (h * (math.sqrt(max(1.0 - e * e * math.sin(om) ** 2, 1e-12)) - e * abs(math.cos(om))))
+    sa = (1.0 + ((a - aT) / (QL_M * aT)) ** QL_N) ** (1.0 / QL_R)
+    P = math.exp(QL_K * (1.0 - a * (1.0 - e) / rpmin))
+    return (1.0 + QL_WP * P) * (QL_W[0] * sa * ((a - aT) / adot) ** 2 + QL_W[1] * (e / edot) ** 2
+                                + QL_W[2] * (i / idot) ** 2)
+
+def _ql_D(a, e, i, th, u_lat, om, h, p, aT, mu, f, rpmin):
+    """dQ/d(a, e, i) through the Gauss equations: the RTN vector whose negative is the push direction."""
+    oe = [a, e, i]
+    g = []
+    for k in range(3):
+        d = 1e-6 * max(abs(oe[k]), 1e-3)
+        up, dn = list(oe), list(oe)
+        up[k] += d
+        dn[k] -= d
+        g.append((_ql_Q(*up, om, aT, mu, f, rpmin) - _ql_Q(*dn, om, aT, mu, f, rpmin)) / (2.0 * d))
+    r = p / (1.0 + e * math.cos(th))
+    st, ct = math.sin(th), math.cos(th)
+    psi = np.array([[2.0 * a * a / h * e * st, 2.0 * a * a / h * p / r, 0.0],
+                    [p / h * st, ((p + r) * ct + r * e) / h, 0.0],
+                    [0.0, 0.0, r * math.cos(u_lat) / h]])
+    return np.array(g) @ psi
+
+def _ql_fix(w, T):
+    """-> (need, next, "now") from the Q-law, or None to leave it to the greedy push."""
+    p = _pp(w, T)
+    r, u = _rel(w, T)
+    mu = float(w["sim"].particles[0].m) + p.m
+    sense = -1.0 if _is_retro(w, p.m) else 1.0
+    if 2.0 / float(np.linalg.norm(r)) - float(u @ u) / mu <= 0.0:
+        return None
+    a, e, i, th, u_lat, om, h, pl, rn = _ql_elements(r, u, mu, sense)
+    if e > GUIDE_E_MAX or i > 0.5 * math.pi:
+        return None
+    aT = target_a(w, T)
+    f = 2.0 * F_LASER / p.m
+    rpmin = QL_RPMIN * aT
+    D = _ql_D(a, e, i, th, u_lat, om, h, pl, aT, mu, f, rpmin)
+    Dn = float(np.linalg.norm(D))
+    if Dn <= 0.0 or not math.isfinite(Dn):
+        return None
+    Rh = r / rn
+    Nh = _cross(r, u) / h
+    Th = _cross(Nh, Rh)
+    dirn = -(D[0] * Rh + D[1] * Th + D[2] * Nh) / Dn
+    qd_now = -f * Dn
+    cache = w.setdefault("ql_eff", {})
+    t = w["sim"].t
+    if T not in cache or t - cache[T][0] > EFF_EVERY:
+        qs = []
+        for thk in np.linspace(0.0, 2.0 * math.pi, 24, endpoint=False):
+            ul = thk + om
+            Dk = _ql_D(a, e, i, thk, ul, om, h, pl, aT, mu, f, rpmin)
+            qs.append(-f * float(np.linalg.norm(Dk)))
+        cache[T] = (t, min(qs), max(qs))
+    qmin, qmax = min(cache[T][1], qd_now), max(cache[T][2], qd_now)
+    eta_r = (qd_now - qmax) / (qmin - qmax) if qmin < qmax else 1.0
+    x, v = _xv(p)
+    size = orbit_err(w, x, v, p.m, aT)
+    if eta_r < QL_ETA_R:
+        return np.zeros(3), dirn, "now"
+    return dirn * size, dirn * size, "now"
+
+PLUME_ESC_K = 2.5
+PLUME_COS = 0.5
+
+def _plume_fate(w, T, d, ej):
+    """Two-body score of a plume direction d (unit, star frame) at speed scale ej: the weighted share of the plume's speed
+    quantiles whose orbit round the star is bound, clears the sublimation radius and stays inside R_EXIT; x1.5 when
+    its size lands inside the ring (RING_VISC_TAU settles it there). C at 0.1: backward 1.25 vs radial 1.0; B at 0.27
+    (2.5 x its escape speed): backward 0.65 (the tail dips into the star) vs radial 1.2."""
+    r, v = _rel(w, T)
+    mu = float(w["sim"].particles[0].m)
+    score = 0.0
+    for k, wt in ((0.5, 0.4), (1.0, 0.4), (2.5, 0.2)):
+        V = v + d * (k * ej)
+        E = 0.5 * float(V @ V) - mu / max(float(np.linalg.norm(r)), 1e-9)
+        if E >= 0.0:
+            continue
+        a = -mu / (2.0 * E)
+        L2 = float(_cross(r, V) @ _cross(r, V))
+        e = math.sqrt(max(1.0 - L2 / (mu * a), 0.0))
+        if a * (1.0 - e) > R_SUB0 and a * (1.0 + e) < R_EXIT:
+            score += wt * (1.5 if R_IN <= a <= R_OUT else 1.0)
+    return score
+
+def _plume_hit(w, T, x):
+    """PLUME AIM (2026-10-28 RING RETURN, scope.md): the point on T's surface the beam should hit so that the vapour plume
+    (it leaves along the surface normal there, the trim rule since 10-26) flies the way that keeps the debris in the
+    system: BACKWARDS along T's motion when that drops it into the ring (C: a slow plume lowers the periapsis into the
+    band, RING_VISC_TAU settles it), RADIAL when a backward plume would fall into the star (the pair at 1.45: its
+    plume must leave above B's escape speed 0.108, and that much against the orbit dips below the sublimation radius;
+    13:30, the farm's first ring-return hour). Chosen per push by _plume_fate; backward wins ties (neat). The push
+    itself stays along the beam (declared exchange rate). Clamped to PLUME_COS of the direction toward the ship.
+    Returns (hit point, surface normal there)."""
+    p = _pp(w, T)
+    xT = np.array(p.xyz)
+    to_s = x - xT
+    to_s /= max(float(np.linalg.norm(to_s)), 1e-9)
+    r, v = _rel(w, T)
+    hv = _cross(r, v)
+    hn, rn = float(np.linalg.norm(hv)), float(np.linalg.norm(r))
+    if hn > 1e-12 and rn > 1e-9:
+        rh = r / rn
+        back = -_cross(hv / hn, rh)
+        ej = max(EJ_SPEED, PLUME_ESC_K * math.sqrt(2.0 * p.m / max(p.r, 1e-6)))
+        cands = [(back, 0.05), (rh, 0.0), (-rh, 0.0)]
+        want = max(cands, key=lambda c: _plume_fate(w, T, c[0], ej) + c[1]
+                   + 0.01 * float(c[0] @ to_s))[0]
+    else:
+        want = to_s
+    c = float(want @ to_s)
+    if c < PLUME_COS:
+        perp = want - c * to_s
+        pn = float(np.linalg.norm(perp))
+        n = to_s if pn < 1e-9 else PLUME_COS * to_s + math.sqrt(1.0 - PLUME_COS ** 2) * perp / pn
+    else:
+        n = want
+    return xT + p.r * n, n
+
+def _c_trim_phis(w):
+    """2026-11-05: the trim stations of C's DUAL RING trims -- BURN: ahead / behind (DUAL_BURN_PHI); KEEP TRIM: ahead /
+    behind just inside C (DUAL_KEEP_PHI). None otherwise."""
+    st = w.get("star") or {}
+    if w.get("mode") not in DUAL_KINDS or "C" not in w["ids"]:
+        return None
+    return DUAL_BURN_PHI if st.get("stage") == "burn" else DUAL_KEEP_PHI if st.get("stage") == "keep" else None
+
+def _burn_trim(w, T):
+    """2026-11-05 BURN SERVO (scope.md): in DUAL RING's BURN (and KEEP TRIM) the C trim uses _c_trim_phis stations and a
+    servoed beam share instead of TRIM_P's. -> ship 0's share, or None (not such a trim)."""
+    if T != "C" or _c_trim_phis(w) is None:
+        return None
+    p = _pp(w, "C")
+    n = _star_need(w)[0]
+    d0 = -_trim_param(w, T, 0, phis=_c_trim_phis(w))[0]
+    d0 = d0 / max(float(np.linalg.norm(d0)), 1e-12)
+    full = 2.0 * F_LASER * DUAL_BURN_POWER * TRIM_RECOIL / max(p.m, 1e-12)
+    x = float(n @ d0) / DUAL_BURN_TAU / max(full, 1e-12)
+    return 0.5 + 0.5 * max(-2.0 * DUAL_BURN_SHR, min(2.0 * DUAL_BURN_SHR, x))
+
+def _trim_param(w, T, i, phis=None):
+    """TRIM DRILL geometry for ship i: (station offset from the moon, aim point on its disk). Frame: R radial out (in
+    the ring plane), N the ring normal, A = N x R along the orbit."""
+    xT = np.array(_pp(w, T).xyz)
+    r = xT - np.array(w["sim"].particles[0].xyz)
+    n_pl = _plane_n(w, T)
+    Nh = np.array([0.0, 0.0, 1.0]) if n_pl is None else n_pl
+    Rh = np.array([r[0], r[1], 0.0]) if n_pl is None else r - Nh * float(r @ Nh)
+    Rh /= max(float(np.linalg.norm(Rh)), 1e-12)
+    Ah = _cross(Nh, Rh)
+    ph, th = math.radians((phis or TRIM_P["phi"])[i]), math.radians(TRIM_P["theta"][i])
+    d = math.cos(th) * (math.cos(ph) * Rh + math.sin(ph) * Ah) + math.sin(th) * Nh
+    rel = d * D_STAND * TRIM_P["dist"][i]
+    los = -d
+    e1 = _cross(los, Nh)
+    if float(np.linalg.norm(e1)) < 0.2:
+        e1 = _cross(los, Ah)
+    e1 /= float(np.linalg.norm(e1))
+    e2 = _cross(e1, los)
+    off = TRIM_P["ox"][i] * e1 + TRIM_P["oy"][i] * e2
+    on = float(np.linalg.norm(off))
+    if on > 0.95:
+        off *= 0.95 / on
+    return rel, xT + _pp(w, T).r * off
+
 def team_need(w, T):
     """The push moon T needs RIGHT NOW (vector), the direction to get ready for next, and how the burn is gated
     ("eff": only where a push pays; "now": burn at once). Orbit shape (size / roundness / tilt) toward its target;
     then a fine size trim (the pair's dance needs its distances to ~0.2 %)."""
-    if w.get("mode") == MODE_STAR and T == "C":
+    if w.get("mode") in STAR_KINDS and T == "C" and w.get("refill_catch") != "C":
         return _star_need(w)
+    fds = w.get("feed") or {}
+    if T == FEED_SLOT and fds.get("retro") and fds.get("phase") in ("sweep", "drop") and T in w["ids"]:
+        return _scoop_drop_need(w, fds)
+    if T == w.get("refill_catch") and T in w["ids"]:
+        r, v = _rel(w, T)
+        rn = float(np.linalg.norm(r))
+        hv = _cross(r, v)
+        th = _cross(hv / max(float(np.linalg.norm(hv)), 1e-12), r / max(rn, 1e-9))
+        home = w["home"].get(T, rn)
+        if float(r @ v) > 0.0 and rn < 0.97 * home:
+            return np.zeros(3), th, "now"
+        if T == FEED_SLOT and (w.get("feed") or {}).get("retro") and rn < 0.9 * home:
+            return np.zeros(3), th, "now"
+        n_pl = _plane_n(w, T)
+        if n_pl is None:
+            thp = np.array([-r[1], r[0], 0.0]) / max(math.hypot(r[0], r[1]), 1e-9) * (1.0 if hv[2] >= 0.0 else -1.0)
+        else:
+            thp = _plane_tangent(n_pl, r) * (1.0 if float(hv @ n_pl) >= 0.0 else -1.0)
+        need = thp * math.sqrt(float(w["sim"].particles[0].m) / rn) - v
+        if float(np.linalg.norm(need)) < 0.02:
+            w["refill_catch"] = None
+            w["log"].append(f"REFILL: catch complete -- {T} caught at the top of its transfer orbit (r {rn:.2f})")
+            return moon_dv(w, T), moon_dv(w, T), "eff"
+        return need, need, "now"
     fd = w.get("feed")
     if fd and fd.get("phase") == "flip" and T == fd.get("imp"):
         return _feed_need(w, T)
@@ -1275,6 +4289,14 @@ def team_need(w, T):
     mu = w["sim"].particles[0].m + p.m
     dv = moon_dv(w, T)
     if float(np.linalg.norm(dv)) > D_SHAPE:
+        if GUIDANCE == "planned" and w["team"].get("cls") != "danger":
+            plan = _planned_fix(w, T)
+            if plan is not None:
+                return plan
+        if GUIDANCE == "qlaw" and w["team"].get("cls") != "danger":
+            plan = _ql_fix(w, T)
+            if plan is not None:
+                return plan
         return dv, dv, "eff"
     r, v = _rel(w, T)
     rn = float(np.linalg.norm(r))
@@ -1291,7 +4313,7 @@ def _sky_frac(R, d):
         return 0.5
     return 0.5 * (1.0 - math.sqrt(max(0.0, 1.0 - (R / d) ** 2)))
 
-def light_push(w, nm, J, heat=1.0):
+def light_push(w, nm, J, heat=1.0, recoil=1.0):
     """LASER (user 2026-10-21: "stop the lasers burning down the moons"): the beam pushes with LIGHT (radiation
     pressure). Momentum J onto the moon, no mass lost, no ejecta, a little heat. Real light pressure is far weaker;
     F_LASER is a declared strength. `heat` scales the thermal book only (STAR_SLING uses a gentler value on C)."""
@@ -1299,12 +4321,23 @@ def light_push(w, nm, J, heat=1.0):
     Jm = float(np.linalg.norm(J))
     if Jm <= 0.0:
         return 0.0, 0.0
-    dv = J / p.m
+    dv = J * recoil / p.m
     p.vx += float(dv[0]); p.vy += float(dv[1]); p.vz += float(dv[2])
     w["heat"][nm] = w["heat"].get(nm, 0.0) + heat * HEAT_FRAC * 0.5 * Jm * V_EJ / (HEAT_C * p.m)
     return Jm, 0.0
 
-def ablate(w, nm, J):
+LASER_ABL = 0.3
+
+def laser_push(w, nm, J, heat=1.0, recoil=1.0, spray=-1.0, jet=None, cone=None):
+    """LASER (2026-10-24, scope.md): LASER_ABL of the push is a vapour jet off the lit side (ablate(): mass, radius,
+    ring grains), the rest is light (light_push). -> (|J|, mass lost). recoil < 1 / jet / cone = a V trim (2026-10-26)."""
+    Ja, dma = ablate(w, nm, LASER_ABL * J, recoil, spray, jet, cone)
+    if nm not in w["ids"]:
+        return Ja, dma
+    Jl, _ = light_push(w, nm, (1.0 - LASER_ABL) * J, heat, recoil)
+    return Ja + Jl, dma
+
+def ablate(w, nm, J, recoil=1.0, spray=-1.0, jet=None, cone=None):
     """THE PUSH RULE (laser and nuke alike): impulse J (vector) on body nm, paid with mass |J| / V_EJ blasted off the
     side facing the source. Moon momentum + J; radius shrinks with mass; HEAT_FRAC of the ejecta energy heats it;
     the lost mass is queued as ejecta grains."""
@@ -1319,7 +4352,7 @@ def ablate(w, nm, J):
         Jm = dm * V_EJ
     m0 = p.m
     m1 = m0 - dm
-    dv = J / m1
+    dv = J * recoil / m1
     p.vx += float(dv[0]); p.vy += float(dv[1]); p.vz += float(dv[2])
     p.m = m1
     p.r = p.r * (m1 / m0) ** (1.0 / 3.0)
@@ -1329,7 +4362,10 @@ def ablate(w, nm, J):
     w["carry"][nm] = n - ni
     if ni > 0:
         x, v = _xv(p)
-        w["emit"].append((x, v, -J / Jm, p.r, ni, EJ_COS, V_EJ / (0.5 * (1.0 + EJ_COS))))
+        ejd = np.asarray(jet, dtype=float) if jet is not None else spray * J / Jm
+        cs = EJ_COS if cone is None else cone
+        ej = max(EJ_SPEED, PLUME_ESC_K * math.sqrt(2.0 * p.m / max(p.r, 1e-6)))
+        w["emit"].append((x, v, ejd, p.r, ni, cs, ej / (0.5 * (1.0 + cs)), _tag(nm)))
     w["dm_total"] += dm
     w["ring_mass"] += dm
     return Jm, dm
@@ -1337,6 +4373,7 @@ def ablate(w, nm, J):
 def shatter(w, nm, J, e_spec):
     """SHATTER RULE: the blast gave body nm more than Q_STAR per unit mass -> it breaks apart. It leaves REBOUND; ALL its
     mass becomes grains around its post-blast velocity, thrown in all directions with the surplus energy."""
+    w["demo_ok_t"] = w["sim"].t + DEMO_COOL
     p = _pp(w, nm)
     m = p.m
     x, v = _xv(p)
@@ -1344,7 +4381,7 @@ def shatter(w, nm, J, e_spec):
     n = int(m / GRAIN_MASS)
     vf = math.sqrt(2.0 * max(e_spec - Q_STAR, 1e-6))
     Jn = float(np.linalg.norm(J))
-    w["emit"].append((x, v1, J / max(Jn, 1e-30), p.r, n, -1.0, vf))
+    w["emit"].append((x, v1, J / max(Jn, 1e-30), p.r, n, -1.0, vf, _tag(nm)))
     w["sim"].remove(w["ids"].index(nm))
     w["ids"].remove(nm)
     w["heat"].pop(nm, None)
@@ -1355,6 +4392,9 @@ def shatter(w, nm, J, e_spec):
     w["flash"] = w["flash"][-4:]
     w["log"].append(f"SHATTERED: {nm} ({m / w['mass0'].get(nm, m) * 100:.0f} % of its start mass) took {e_spec:.2f} per "
                     f"unit mass > strength {Q_STAR} -> {n} grains, fragments fly at ~{vf:.2f}")
+    for dn, dk in w["nukes"].items():
+        if dk.get("deflect") and dk.get("target") == nm and dk.get("go") is None:
+            dk.update(go=w["sim"].t, dv=DEFLECT_K * (Jn / m + vf), R=DEFLECT_R * p.r)
 
 def detonate(w, nm, pos, why):
     """A nuke goes off at pos: every moon is pushed by yield x its sky fraction, away from the blast (ablation)."""
@@ -1366,6 +4406,11 @@ def detonate(w, nm, pos, why):
     if nk is None:
         return
     hits = []
+    if nk.get("Jset") and nk.get("target") in w["ids"]:
+        pT = _pp(w, nk["target"])
+        dT = float(np.linalg.norm(np.array(pT.xyz) - np.array(pos, dtype=float)))
+        if dT <= pT.r + FUSE_NEAR:
+            nk["Jfull"] = nk["Jset"] / max(_sky_frac(pT.r, dT), 1e-6)
     sc = np.array(sim.particles[0].xyz)
     p0 = np.array(pos, dtype=float)
     rr = p0 - sc
@@ -1409,6 +4454,9 @@ def detonate(w, nm, pos, why):
             hits.append(f"STAR LIFT -> {slot}" if slot else "STAR LIFT failed (no free slot)")
         else:
             hits.append("STAR LIFT MISS (blast not at the star)")
+    if nk.get("deflect") and nk.get("dv"):
+        w["grain_blast"] = (np.array(pos, dtype=float), float(nk["dv"]), float(nk["R"]))
+        hits.append(f"BLAST WAVE on the debris (dv {nk['dv']:.3f}, radius {nk['R']:.3f})")
     w["flash"].append((np.array(pos, dtype=float), sim.t, nk["Jfull"]))
     w["flash"] = w["flash"][-4:]
     w["n_det"] += 1
@@ -1434,6 +4482,11 @@ def wreck(w, sn, other):
 def _spring_accel(w, x, v, S, vS, aS, T):
     """The hand-written flight: fly to the station S (riding with the moon), round the star / the moon if in the way."""
     P, via = _route(w, x, S)
+    fd = w.get("feed") or {}
+    if fd.get("style") == "plunge" and T == fd.get("imp") and fd.get("sub") in ("plunge", "oberth", "guide"):
+        P, via = S, True
+        a = (vS + _clip(K_POS * (S - x), V_CLOSE) - v) / TAU_V + (aS - grav(w, x))
+        return _clip(a, A_SHIP)
     if not via:
         S, _ = _route_round(x, S, np.array(_pp(w, T).xyz), _pp(w, T).r + AVOID + 0.06)
     if via:
@@ -1473,6 +4526,12 @@ def _avoid(w, x, v=None):
                 a += A_SHIP * (side - 0.5 * u / math.sqrt(uu))
     return a
 
+def _keepout(w):
+    """The ships' no-fly radius about the star (EXT: the ringhole makes it 3 Rs)."""
+    if EXT["keepout"]:
+        return EXT["keepout"](w)
+    return w["sim"].particles[0].r + STAR_ROUTE
+
 def _star_blocks(w, a, b):
     st = w["sim"].particles[0]
     c = np.array(st.xyz)
@@ -1495,7 +4554,7 @@ def _route(w, x, S):
     dh = d / L
     t = float(np.clip((c - x) @ dh, 0.0, L))
     q = x + dh * t - c
-    Rs = st.r + STAR_ROUTE
+    Rs = _keepout(w)
     if float(np.linalg.norm(q)) >= Rs or t <= 0.0 or t >= L:
         return S, False
     out = q if float(np.linalg.norm(q)) > 1e-6 else _cross(dh, [0.0, 0.0, 1.0])
@@ -1535,7 +4594,7 @@ def _fall_guard(w, x, v):
     E = 0.5 * float(u @ u) - mu / rn
     e = math.sqrt(max(0.0, 1.0 + 2.0 * E * h2 / (mu * mu)))
     q = h2 / (mu * (1.0 + e))
-    if q >= st.r + STAR_SAFE:
+    if q >= _keepout(w) - STAR_ROUTE + STAR_SAFE:
         return None
     rh = r / rn
     tang = u - rh * float(u @ rh)
@@ -1588,7 +4647,17 @@ def _farm_step(w, h):
             s["a"] = a
             s["laser"], s["beam"] = False, None
             off = float(np.linalg.norm(x - S))
-            if off < 2.0 * FIRE_TOL and not any(nk.get("star_lift") for nk in w["nukes"].values()):
+            safe = True
+            if f.get("retro"):
+                if sim.t >= f.get("safe_next", -1.0):
+                    f["safe_next"] = sim.t + RETRO_LIFT_EVERY
+                    f["safe_clr"] = _lift_phase(w, lift_target(w, f["slot"]), -1.0, with_clear=True, n_pl=_plane_n(w, f["slot"]))[1]
+                    if f["safe_clr"] < RETRO_LIFT_CLEAR and not f.get("waited"):
+                        f["waited"] = True
+                        w["log"].append(f"RETRO LIFT of {f['slot']}: no safe crossing of the moons' lanes now (clear "
+                                        f"{f['safe_clr']:+.2f}) -- waiting")
+                safe = f.get("safe_clr", -9.9) >= RETRO_LIFT_CLEAR
+            if safe and off < 2.0 * FIRE_TOL and not any(nk.get("star_lift") for nk in w["nukes"].values()):
                 aim = np.array(st.xyz) - x
                 an = float(np.linalg.norm(aim))
                 if an > 1e-9:
@@ -1619,9 +4688,16 @@ def _farm_step(w, h):
 
 def _rosette_step(w, h):
     """Two ships, one follower each: ship0 holds B at +120 deg from A, ship1 holds C at +240 deg.
-    A damped position/velocity spring pulls each follower to its rotating target point; the ship's beam supplies
-    that correction (light push: no mass loss). This is a guided formation, not a blind orbital burn."""
+    POLAR guidance (2026-10-25): per follower the beam tracks (a) a radial speed toward its lane radius -- offset by
+    the phase error, so phasing happens through orbital mechanics (higher = slower, lower = faster) -- and (b) the local
+    circular speed; z is damped flat. Every correction is a small beam push (ROSETTE_DV_LIMIT per frame), never a vector
+    through the star. Light push: no mass loss. This is a guided formation, not a blind orbital burn."""
     sim = w["sim"]
+    if "A" not in w["ids"]:
+        for sn in SHIPS:
+            if sn in w["ships"]:
+                w["ships"][sn]["laser"], w["ships"][sn]["beam"] = False, None
+        return
     st = sim.particles[0]
     sx = np.array(st.xyz)
     sv = np.array(st.vxyz)
@@ -1639,44 +4715,64 @@ def _rosette_step(w, h):
         if T not in w["ids"]:
             s["laser"], s["beam"] = False, None
             continue
-        sp = _pp(w, sn)
-        x, v = _xv(sp)
-        q = _pp(w, T)
-        xT, vT = _xv(q)
+        xT, vT = _xv(_pp(w, T))
+        rel, vrel = xT - sx, vT - sv
+        rT = max(math.hypot(float(rel[0]), float(rel[1])), 1e-9)
+        rhat = np.array([rel[0] / rT, rel[1] / rT, 0.0])
+        that = np.array([-rhat[1], rhat[0], 0.0])
+        vr, vt = float(vrel @ rhat), float(vrel @ that)
         ang = ta + ROSETTE_ANG * (1.0 if i == 0 else 2.0)
-        xdes = sx + ROSETTE_A * np.array([math.cos(ang), math.sin(ang), 0.0])
-        rdes = xdes - sx
-        vdes = sv + omA * np.array([-rdes[1], rdes[0], 0.0])
-        acc = -ROSETTE_KP * (xT - xdes) - ROSETTE_KD * (vT - vdes)
+        e = (math.atan2(float(rel[1]), float(rel[0])) - ang + math.pi) % (2.0 * math.pi) - math.pi
+        e *= 1.0 if omA >= 0.0 else -1.0
+        r_des = ROSETTE_A * (1.0 + max(-ROSETTE_R_OFF, min(ROSETTE_R_OFF, ROSETTE_K_PHASE_R * e)))
+        vr_des = max(-ROSETTE_VR_MAX, min(ROSETTE_VR_MAX, ROSETTE_K_RAD * (r_des - rT)))
+        vt_des = math.copysign(math.sqrt(st.m / rT), omA if omA != 0.0 else 1.0)
+        acc = (ROSETTE_KP * ((vr_des - vr) * rhat + (vt_des - vt) * that)
+               - np.array([0.0, 0.0, ROSETTE_KD * float(vrel[2]) + ROSETTE_KP * float(rel[2])]))
         dv = _clip(acc * h, ROSETTE_DV_LIMIT)
-        needn = float(np.linalg.norm(dv))
-        d = dv / needn if needn > 1e-9 else np.array([-math.sin(ang), math.cos(ang), 0.0])
-        S = xT - d * D_STAND
-        vS = vT
-        aS = grav(w, S)
-        P, via = _route(w, x, S)
-        if via:
-            a = (_clip(K_POS * (P - x), V_CLOSE) - v) / TAU_V
-        else:
-            a = (vS + _clip(K_POS * (S - x), V_CLOSE) - v) / TAU_V + (aS - grav(w, x))
-        a = _clip(a + _avoid(w, x, v), A_SHIP)
-        fg = _fall_guard(w, x, v)
-        if fg is not None:
-            a = fg
-        sp.vx += float(a[0]) * h; sp.vy += float(a[1]) * h; sp.vz += float(a[2]) * h
-        s["a"] = a
-        if needn > (0.0006 if s["laser"] else 0.0040):
-            light_push(w, T, dv * q.m)
-            f = xT - x
-            fn = max(float(np.linalg.norm(f)), 1e-9)
-            s["beam"] = xT - (f / fn) * q.r
-            s["pw"] = 1.0
-            fire = True
-        else:
-            fire = False
-        s["laser"] = fire
-        if not fire:
-            s["beam"] = None
+        _beam_follow(w, h, sn, T, dv, that * (1.0 if omA >= 0.0 else -1.0))
+
+def _beam_follow(w, h, sn, T, dv, d0=None, fire=None):
+    """One ship holds station D_STAND behind moon T (against the push dv) and its laser gives T the speed change dv
+    (laser_push: ablation + light). Shared by ROSETTE and the OVERTAKE. fire: the caller's on/off decision (None =
+    ROSETTE's per-frame rule with hysteresis)."""
+    s = w["ships"][sn]
+    sp = _pp(w, sn)
+    x, v = _xv(sp)
+    q = _pp(w, T)
+    xT, vT = _xv(q)
+    needn = float(np.linalg.norm(dv))
+    if d0 is None:
+        d0 = vT / max(float(np.linalg.norm(vT)), 1e-9)
+    d = dv / needn if needn > 1e-9 else d0
+    S = xT - d * D_STAND
+    vS = vT
+    aS = grav(w, S)
+    P, via = _route(w, x, S)
+    if via:
+        a = (_clip(K_POS * (P - x), V_CLOSE) - v) / TAU_V
+    else:
+        a = (vS + _clip(K_POS * (S - x), V_CLOSE) - v) / TAU_V + (aS - grav(w, x))
+    a = _clip(a + _avoid(w, x, v), A_SHIP)
+    fg = _fall_guard(w, x, v)
+    if fg is not None:
+        a = fg
+    sp.vx += float(a[0]) * h; sp.vy += float(a[1]) * h; sp.vz += float(a[2]) * h
+    s["a"] = a
+    if fire is None:
+        fire = needn > (0.0006 if s["laser"] else 0.0040)
+    if fire:
+        laser_push(w, T, dv * q.m)
+        f = xT - x
+        fn = max(float(np.linalg.norm(f)), 1e-9)
+        s["beam"] = xT - (f / fn) * q.r
+        s["pw"] = 1.0
+        fire = True
+    else:
+        fire = False
+    s["laser"] = fire
+    if not fire:
+        s["beam"] = None
 
 def star_push(w, J):
     """A blast on the STAR (herding): impulse J onto the star, paid with |J| / V_EJ_STAR of its mass, blown off the
@@ -1693,7 +4789,7 @@ def star_push(w, J):
     n = int(dm / GRAIN_MASS)
     if n > 0:
         x, v = _xv(st)
-        w["emit"].append((x, v, -J / Jm, st.r, n, EJ_COS, V_EJ_STAR / (0.5 * (1.0 + EJ_COS))))
+        w["emit"].append((x, v, -J / Jm, st.r, n, EJ_COS, V_EJ_STAR / (0.5 * (1.0 + EJ_COS)), 5))
     w["dm_total"] += dm
     w["ring_mass"] += dm
     return Jm, dm
@@ -1702,13 +4798,16 @@ def _herd_update(w):
     """Is the star to be herded home this frame? Sets w["herd"]["dv"] (the star velocity change wanted)."""
     sim = w["sim"]
     st = sim.particles[0]
-    x, v = np.array(st.xyz), np.array(st.vxyz)
+    ms = [_pp(w, nm) for nm in w["ids"] if nm == "star" or kind(nm) == "moon"]
+    Ms = sum(p.m for p in ms)
+    x = sum(np.array(p.xyz) * p.m for p in ms) / Ms
+    v = sum(np.array(p.vxyz) * p.m for p in ms) / Ms
     d, vn = float(np.linalg.norm(x)), float(np.linalg.norm(v))
     if w.get("mode") == MODE_FARM:
         return False
     hd = w.get("herd")
     if hd is None:
-        if d <= HERD_START or w.get("herd_cool", -1e9) > sim.t:
+        if not HERD_ON or d <= HERD_START or w.get("herd_cool", -1e9) > sim.t:
             return False
         hd = w["herd"] = dict(t0=sim.t, shots=0, J=0.0, dm=0.0, m0=st.m, dv=np.zeros(3))
         w["log"].append(f"STAR HERD: the star is {d:.2f} from home, drifting {vn:.4f} -- both ships to the star")
@@ -1825,77 +4924,584 @@ def _inc(w, nm):
     hv = _cross(r, v)
     return math.degrees(math.acos(max(-1.0, min(1.0, hv[2] / max(float(np.linalg.norm(hv)), 1e-12)))))
 
-def _dive_law(xr, vr, mu, f, vc0, amax):
-    """BRAKE steering (vectorised): toward the backwards tangential velocity f x vc0 at the current position."""
-    rn = np.linalg.norm(xr, axis=-1, keepdims=True)
-    th = np.cross(np.array([0.0, 0.0, 1.0]), xr / rn)
-    th /= np.maximum(np.linalg.norm(th, axis=-1, keepdims=True), 1e-9)
-    vt = -(f * vc0)[..., None] * th
-    d = vt - vr
-    dn = np.linalg.norm(d, axis=-1, keepdims=True)
-    return d / np.maximum(dn, 1e-12) * np.minimum(amax, dn / 0.01), dn[..., 0]
-
-def _dive_plan(w, imp, tgt):
-    """Dry-run every (f, dv_o) dive with the ships' own steering in a two-body world (star only): the hardest hit
-    that stays outside DIVE_QMIN, or None. Vectorised: ~milliseconds."""
-    st = w["sim"].particles[0]
-    mu = float(st.m)
-    xi, vi = _rel(w, imp)
-    xt, vt0 = _rel(w, tgt)
+def _dive_pick(w, imp, tgt):
+    """2026-10-24 STAR DIVE by calculation: for each flight time, Lambert's backwards orbit from the impactor now to
+    the target's position after that time (its own orbit, Kepler). Keep the hardest hit whose speed change the ships
+    can deliver early in the flight and whose path stays outside DIVE_QMIN. -> dict or None. Formulas only."""
+    mu = float(w["sim"].particles[0].m)
+    ri, vi = _rel(w, imp)
+    rt, vt = _rel(w, tgt)
     amax = 2.0 * F_LASER / _pp(w, imp).m * DIVE_EFF
-    hit = (_pp(w, imp).r + _pp(w, tgt).r) * 0.6
-    F, D = np.meshgrid(DIVE_F, np.array(DIVE_DVO), indexing="ij")
-    F, D = F.ravel(), D.ravel()
-    n = F.size
-    x = np.repeat(xi[None], n, 0); v = np.repeat(vi[None], n, 0)
-    y = np.repeat(xt[None], n, 0); u = np.repeat(vt0[None], n, 0)
-    vc0 = np.full(n, math.sqrt(mu / float(np.linalg.norm(xi))))
-    braking = np.ones(n, bool); burnt = np.zeros(n); alive = np.ones(n, bool)
-    dmin = np.full(n, 9.0); vrel = np.zeros(n); tmin = np.zeros(n); qmin = np.full(n, 9.0)
-    dt = 0.01
-    def g(p):
-        r = np.linalg.norm(p, axis=-1, keepdims=True)
-        return -mu * p / r ** 3
-    for k in range(int(DIVE_T / dt)):
-        a = g(x)
-        ab, dn = _dive_law(x, v, mu, F, vc0, amax)
-        braking &= dn > 0.02
-        a = a + np.where(braking[:, None], ab, 0.0)
-        r = np.linalg.norm(x, axis=-1)
-        burn = (~braking) & (r < DIVE_RBURN) & (burnt < D)
-        vh = v / np.maximum(np.linalg.norm(v, axis=-1, keepdims=True), 1e-12)
-        a = a + np.where(burn[:, None], vh * amax, 0.0)
-        burnt += np.where(burn, amax * dt, 0.0)
-        v = v + a * dt; x = x + v * dt
-        u = u + g(y) * dt; y = y + u * dt
-        qmin = np.minimum(qmin, np.linalg.norm(x, axis=-1))
-        dd = np.linalg.norm(x - y, axis=-1)
-        better = alive & (dd < dmin)
-        dmin = np.where(better, dd, dmin)
-        vrel = np.where(better, np.linalg.norm(v - u, axis=-1), vrel)
-        tmin = np.where(better, (k + 1) * dt, tmin)
-        alive &= ~(dd < hit)
-    ok = (dmin < hit) & (qmin > DIVE_QMIN)
-    if not ok.any():
+    best = None
+    for tof in DIVE_TOF:
+        rtf, vtf = kepler.propagate(rt, vt, float(tof), mu)
+        sol = kepler.lambert(ri, rtf, float(tof), mu, retro=True)
+        if sol is None:
+            continue
+        V1, V2 = sol
+        dv = float(np.linalg.norm(V1 - vi))
+        if dv > min(DIVE_DV_MAX, amax * DIVE_DV_SHARE * (tof - DIVE_SETUP)):
+            continue
+        q = kepler.min_r_on_arc(ri, V1, rtf, V2, mu)
+        if q < DIVE_QMIN:
+            continue
+        vrel = float(np.linalg.norm(V2 - vtf))
+        if best is None or vrel > best["vrel"]:
+            best = dict(tof=float(tof), dv=dv, q=q, vrel=vrel)
+    return best
+
+def _dive_guide(w, imp, tgt, t_hit, retro=True):
+    """Re-solve the intercept from NOW for the time left -> the speed change to push for (zeros when coasting)."""
+    T = t_hit - w["sim"].t
+    if T <= DIVE_COAST_T:
+        return np.zeros(3)
+    mu = float(w["sim"].particles[0].m)
+    ri, vi = _rel(w, imp)
+    rt, vt = _rel(w, tgt)
+    rtf, _ = kepler.propagate(rt, vt, T, mu)
+    sol = kepler.lambert(ri, rtf, T, mu, retro=retro)
+    return np.zeros(3) if sol is None else sol[0] - vi
+
+def _feed_sense_edge(w, sense):
+    """2026-11-05 FEED SPRAY GEOMETRY: the edge of the ring flowing in `sense` (+1 prograde / -1 retro) that faces the
+    other ring -- prograde: its OUTER edge, retro: its INNER edge -- from the packing profile; None if there is no such
+    ring (no bin at least FEED_EDGE_D x a fresh ring dense in that sense)."""
+    prof = w.get("rad_prof")
+    if prof is None:
         return None
-    k = int(np.argmax(np.where(ok, vrel, -1.0)))
-    return dict(f=float(F[k]), dvo=float(D[k]), vc0=float(vc0[k]), vrel=float(vrel[k]), t_hit=float(tmin[k]),
-                q=float(qmin[k]), amax=float(amax))
+    rc, dd, ff = prof[0], prof[1], prof[2]
+    den = np.asarray(dd) * (np.asarray(ff) if sense < 0 else 1.0 - np.asarray(ff))
+    hit = rc[den >= FEED_EDGE_D]
+    if len(hit) == 0:
+        return None
+    return float(hit.max()) if sense > 0 else float(hit.min())
+
+def _feed_blast_dir(w, fd, T):
+    """2026-11-05 FEED SPRAY GEOMETRY: the demolition shove's direction for the feed moon = RADIAL (the ships stand beside
+    it, not behind), outward or inward: the side whose ship stations (D_STAND the other way) have more room from every
+    moon's orbit size and from the star. Chosen once per feed (fd["blast_s"]), so the ships do not swap sides."""
+    r = _rel(w, T)[0]
+    rh = np.array([r[0], r[1], 0.0])
+    rn = max(float(np.linalg.norm(rh)), 1e-9)
+    rh /= rn
+    if fd.get("blast_s") is None:
+        moon_a = [_orbit_a(w, nm)[0] for nm in w["ids"] if kind(nm) == "moon" and nm != T]
+        def room(sg):
+            rs = rn - sg * D_STAND
+            return min([abs(rs - a) for a in moon_a] + [rs - DANGER_Q])
+        fd["blast_s"] = 1.0 if room(1.0) >= room(-1.0) else -1.0
+        w["log"].append(f"{_feed_tag(w) if fd.get('retro') else 'RING FEED'}: the ships blast the feed moon "
+                        f"from {'inside' if fd['blast_s'] > 0 else 'outside'} (a radial shove keeps the debris on its lane)")
+    vh = _rel(w, T)[1]
+    vh = vh / max(float(np.linalg.norm(vh)), 1e-9)
+    d = fd["blast_s"] * rh - FEED_BLAST_BACK * vh
+    return d / max(float(np.linalg.norm(d)), 1e-9)
+
+def _lane_near_moon(w, L, clear=None):
+    """2026-11-12 (Fable review, user OK; phone-ringbox scope): does lane L (a ring-plane radius) touch a moon's orbit?
+    The old test was |L - a| < FEED_LANE_CLEAR (circular moons only). Now from the osculating orbit: a moon near the
+    ring's plane (i < LANE_FLAT_I, or > 180 - it) sweeps everything from periapsis to apoapsis (+- clear); an inclined
+    one meets the plane only at its two NODE radii r = p / (1 +- e cos w) (+- clear). F itself is never counted."""
+    clear = FEED_LANE_CLEAR if clear is None else clear
+    for nm in w["ids"]:
+        if kind(nm) != "moon" or nm == FEED_SLOT:
+            continue
+        a, e, i, _node, wp = _osc_goal(w, nm)[:5]
+        e = min(max(float(e), 0.0), 0.95)
+        if i < LANE_FLAT_I or i > 180.0 - LANE_FLAT_I:
+            if a * (1.0 - e) - clear < L < a * (1.0 + e) + clear:
+                return nm
+        else:
+            pl = a * (1.0 - e * e)
+            cw = math.cos(math.radians(float(wp)))
+            for rn in (pl / max(1.0 + e * cw, 1e-6), pl / max(1.0 - e * cw, 1e-6)):
+                if abs(L - rn) < clear:
+                    return nm
+    return None
+
+LANE_FLAT_I = 15.0
+
+def _feed_lane(w):
+    """THE EMPTIEST LANE (2026-10-24, user idea: "move moons to the empty lane before blasting them"): with PR drag off
+    the debris stays where it is born, so the feed moon goes where the ring is thinnest -- the ring's own density map
+    (w["ring_cells"], the RING PULLS BACK grid) binned by distance from the star, per unit area; lanes within
+    FEED_LANE_CLEAR of a moon's orbit size are skipped. -> (lane, why)."""
+    prof = w.get("rad_prof") or w.get("ring_prof_d")
+    rc = w.get("ring_cells")
+    if prof is None and rc is None:
+        return FEED_LANE, "no density map yet"
+    if rc is not None:
+        P, M = rc
+        xs = np.array(w["sim"].particles[0].xyz)
+        r = np.hypot(P[:, 0] - xs[0], P[:, 1] - xs[1])
+    edge = _feed_sense_edge(w, -1.0)
+    best = None
+    for L in FEED_LANES:
+        if abs(L - PAIR_A) < FEED_PAIR_CLEAR or _lane_near_moon(w, L):
+            continue
+        if edge is not None and L > edge - FEED_SENSE_CLEAR:
+            continue
+        dens = None
+        if prof is not None:
+            prc, pdd = np.asarray(prof[0]), np.asarray(prof[1])
+            sel = np.abs(prc - L) < 0.1
+            if sel.any():
+                dens = float(pdd[sel].mean())
+        if dens is None:
+            if rc is None:
+                continue
+            lo, hi = L - 0.1, L + 0.1
+            dens = float(M[(r >= lo) & (r < hi)].sum()) / (math.pi * (hi * hi - lo * lo))
+        if best is None or dens < best[1]:
+            best = (L, dens)
+    if best is None:
+        return FEED_LANE, "every lane is next to a moon"
+    return best[0], (f"the emptiest lane, x{best[1]:.2f} of a fresh ring (radial profile)" if prof is not None
+                     else f"the emptiest lane, {best[1]:.1e} per unit area")
+
+def _feed_lane_retro(w):
+    """2026-11-05 RETRO FEED (scope.md): the retro feed's catch lane = the DENSEST RETROGRADE radius of the live packing
+    profile (pack_update: rad_d density x a fresh ring, rad_f the retrograde share per bin over RING_BAND), +-0.1
+    averaged, inside RING_BAND, with _feed_lane's clearances (PAIR_A by FEED_PAIR_CLEAR, every moon's orbit size -- C's
+    included -- and C's KEEP lane DUAL_KEEP_A by FEED_LANE_CLEAR). -> (lane, why)."""
+    prof = w.get("rad_prof")
+    polar = w.get("mode") == MODE_POLAR
+    if polar:
+        pp = w.get("polar_prof")
+        prof = None if pp is None else (np.asarray(pp[0]), np.ones(len(pp[0])), None,
+                                        np.asarray(pp[2] if w.get("polar_sense") == -1 else pp[1]))
+    moon_a = [_orbit_a(w, nm)[0] for nm in w["ids"] if kind(nm) == "moon" and nm != FEED_SLOT] + [DUAL_KEEP_A]
+    c_a = [DUAL_KEEP_A] + ([_orbit_a(w, "C")[0]] if "C" in w["ids"] else [])
+    lanes = [float(L) for L in np.round(np.arange(RING_BAND[0] + 0.1, RING_BAND[1] - 0.1 + 1e-9, 0.05), 2)
+             if not (abs(L - PAIR_A) < FEED_PAIR_CLEAR or any(abs(L - a) < FEED_LANE_CLEAR for a in moon_a)
+                     or any(abs(L - a) < DUAL_FEED_C_CLEAR for a in c_a) or L > DUAL_KEEP_A - DUAL_FEED_C_CLEAR
+                     or L < PAIR_A + FEED_PAIR_CLEAR
+                     or L < PAIR_A + DUAL_RETRO_PAIR_CLEAR)]
+    if not lanes:
+        return None, "no outer lane clear of C / the moons"
+    best = None
+    if prof is not None:
+        rc, dd, ff = prof[0], prof[1], (prof[3] if polar and len(prof) > 3 else prof[2])
+        rd = np.asarray(dd) * np.asarray(ff)
+        for L in lanes:
+            sel = np.abs(rc - L) < 0.1
+            dens = float(rd[sel].mean()) if sel.any() else 0.0
+            if best is None or dens > best[1]:
+                best = (L, dens)
+    if best is None or best[1] < DUAL_FEED_MIN:
+        L = min(lanes, key=lambda x: abs(x - DUAL_FEED_LANE))
+        return L, ("no packing profile yet" if prof is None else f"no {_polar_word(w) if polar else 'retrograde'} ring in the profile (best "
+                                                                 f"x{best[1]:.3f} at r {best[0]:.2f})") + \
+            f" -- the clear lane nearest {DUAL_FEED_LANE:.2f}"
+    return best[0], f"the densest {_polar_word(w) if polar else 'retrograde'} lane, x{best[1]:.2f} of a fresh ring's density"
+
+def _scoop_out(w):
+    """2026-11-05 SCOOP (scope.md): the stray retrograde material beyond RING_BAND (of N_RING0, the smoothed counter shells)."""
+    return float(sum(w.get("ring_retro_out") or (0.0,)))
+
+def _scoop_lane(w):
+    """2026-11-05 SCOOP (scope.md): the SWEEP lane just outside the stray retrograde material beyond the band: its outer
+    edge = the radius holding DUAL_SCOOP_Q of it (the 4 counter shells, uniform inside a shell) + DUAL_SCOOP_OUT, capped
+    at DUAL_SCOOP_AMAX. -> (lane, why), lane None = no sweep (nothing to scoop, or no lane clear of the moons)."""
+    sh = list(w.get("ring_retro_out") or ())
+    tot = float(sum(sh))
+    if len(sh) != 4 or tot < DUAL_SCOOP_MIN:
+        return None, f"no stray retrograde material outside the ring ({100.0 * tot:.1f} % < {100.0 * DUAL_SCOOP_MIN:.0f} %)"
+    edges = (RING_BAND[1],) + tuple(DUAL_SCOOP_EDGES) + (R_EXIT,)
+    want, acc, edge = DUAL_SCOOP_Q * tot, 0.0, edges[-1]
+    for k in range(4):
+        if acc + sh[k] >= want and sh[k] > 0.0:
+            edge = edges[k] + (want - acc) / sh[k] * (edges[k + 1] - edges[k])
+            break
+        acc += sh[k]
+    lane = round(min(edge + DUAL_SCOOP_OUT, DUAL_SCOOP_AMAX), 2)
+    moon_a = [_orbit_a(w, nm)[0] for nm in w["ids"] if kind(nm) == "moon" and nm != FEED_SLOT]
+    if any(abs(lane - a) < FEED_LANE_CLEAR for a in moon_a):
+        return None, f"the sweep lane {lane:.2f} is next to a moon"
+    return lane, f"stray retro material {100.0 * tot:.1f} % of a fresh ring, outer edge r {edge:.2f}"
+
+def _scoop_period(w, a):
+    return 2.0 * math.pi * math.sqrt(max(a, 1e-6) ** 3 / max(float(w["sim"].particles[0].m), 1e-12))
+
+def _scoop_busy(w):
+    """2026-11-05 SCOOP: F is out sweeping or dropping (no nukes on it, never demolished there for being light)."""
+    fd = w.get("feed") or {}
+    return bool(fd.get("retro")) and fd.get("phase") in ("sweep", "drop")
+
+def _scoop_drop_need(w, fd):
+    """2026-11-05 SCOOP (scope.md): the velocity change F needs while it SWEEPS (team_need, phase "sweep": the vis-viva
+    hold on the sweep lane, as C's retrograde hold) and on its DROP from the sweep lane to the retro ring lane (phase
+    "drop"). Transfer (fd["xfer"]): the Hohmann half-ellipse from fd["x_q"] (start
+    radius) to the lane, in the ring plane, RETROGRADE: tangential speed = its angular momentum / r (exact anywhere on
+    that ellipse, so a coasting F needs nothing), radial speed left alone (as _dual_goto / _star_target do for C).
+    Arrived (within DUAL_LIFT_TOL of the lane, or past the pericenter close to it): circular retrograde at r."""
+    r, v = _rel(w, FEED_SLOT)
+    rn = max(float(np.linalg.norm(r)), 1e-9)
+    mu = float(w["sim"].particles[0].m)
+    n_pl = _plane_n(w, FEED_SLOT)
+    if n_pl is None:
+        rh = np.array([r[0], r[1], 0.0]) / max(math.hypot(r[0], r[1]), 1e-9)
+        th = -np.array([-rh[1], rh[0], 0.0])
+    else:
+        rh = r / rn
+        th = _plane_tangent(n_pl, r)
+    vr = float(v @ rh)
+    if fd.get("phase") == "sweep":
+        vt = math.sqrt(max(mu * (2.0 / rn - 1.0 / float(fd["sweep"])), 0.0))
+        need = th * vt - v
+        return need, need, "now"
+    lane = float(fd["lane"])
+    if fd.get("xfer") and (abs(rn - lane) < DUAL_LIFT_TOL or (vr > 0.0 and rn < lane + 3.0 * DUAL_LIFT_TOL)):
+        fd["xfer"], fd["t_arr"] = False, w["sim"].t
+        w["log"].append(f"{_feed_tag(w)}: F arrived at r {rn:.2f} (lane {lane:.2f}) -- rounding its orbit there")
+    if fd.get("xfer"):
+        Q = float(fd["x_q"])
+        hm = math.sqrt(2.0 * mu * lane * Q / max(lane + Q, 1e-9))
+        want = th * (hm / rn) + rh * vr
+    else:
+        want = th * math.sqrt(mu / rn)
+    need = want - v
+    return need, need, "now"
+
+def _scoop_drop(w, fd, why):
+    """2026-11-05 SCOOP: start (or re-issue) the drop from where F is now."""
+    rn = float(np.linalg.norm(_rel(w, FEED_SLOT)[0]))
+    if "t_drop" not in fd:
+        lane, lwhy = _feed_lane_retro(w)
+        if lane is not None:
+            fd["lane"] = lane
+            why += f"; lane: {lwhy}"
+    fd.update(phase="drop", xfer=True, x_q=rn, t_x=w["sim"].t)
+    fd.setdefault("t_drop", w["sim"].t)
+    w["home"][FEED_SLOT] = fd["lane"]
+    w["log"].append(f"{_feed_tag(w)}: {why} -- F drops from r {rn:.2f} to the retro ring lane {fd['lane']:.2f} "
+                    f"(Hohmann half-ellipse)")
+
+def _scoop_sweep(w, fd):
+    """2026-11-05 SCOOP (scope.md): F sweeps retrograde on its lane (the normal team keeps it round there); every F orbit
+    the stray retro material is compared with an orbit before -> DROP after DUAL_SCOOP_ORB_MIN orbits once it stopped
+    falling (< DUAL_SCOOP_STALL), at the latest after DUAL_SCOOP_ORB_MAX."""
+    t = w["sim"].t
+    P = _scoop_period(w, float(fd["sweep"]))
+    if t - fd["t_mark"] < P:
+        return
+    out = _scoop_out(w)
+    fd["n_orb"] = fd.get("n_orb", 0) + 1
+    fell = (fd["out_mark"] - out) / max(fd["out_mark"], 1e-9)
+    w["log"].append(f"{_feed_tag(w)}: sweep orbit {fd['n_orb']} -- stray retro {100.0 * out:.1f} % (fell "
+                    f"{100.0 * fell:.0f} %), F {_pp(w, FEED_SLOT).m / fd['m_sw0'] * 100.0 - 100.0:+.0f} % mass")
+    fd["t_mark"], fd["out_mark"] = t, out
+    if fd["n_orb"] >= DUAL_SCOOP_ORB_MAX or (fd["n_orb"] >= DUAL_SCOOP_ORB_MIN and fell < DUAL_SCOOP_STALL) \
+            or out < DUAL_SCOOP_MIN:
+        _scoop_drop(w, fd, f"sweep done after {fd['n_orb']} orbits (scooped {(_pp(w, FEED_SLOT).m - fd['m_sw0']) * 1e4:.3f}e-4)")
+
+def _feed_retro_on(w):
+    """2026-11-05 RETRO FEED: a retro feed runs AND DUAL RING is still in KEEP (C held retrograde)."""
+    star = w.get("star") or {}
+    return (bool((w.get("feed") or {}).get("retro")) and w.get("mode") in DUAL_KINDS and star.get("dual")
+            and star.get("phase") == "hold" and star.get("stage") == "keep")
+
+def _feed_retro_unset(w):
+    """F leaves the retrograde set (C stays in it while the star sling holds it)."""
+    rs = _retro_set(w) - {FEED_SLOT}
+    w["retro"] = None if not rs else next(iter(rs)) if len(rs) == 1 else sorted(rs)
+    _plane_set(w, FEED_SLOT, None)
+
+def _feed_retro_end(w, why):
+    """End a retro feed early (logged): a lift charge still in flight is scuttled, the catch is dropped, F leaves the
+    retro set and stays where it is (the normal rules have it), FEED_COOL as after any feed."""
+    f = w.get("farm") or {}
+    nm = f.get("nuke")
+    if nm is not None and (nm in w["ids"] or nm in w["nukes"]):
+        w["nukes"].pop(nm, None)
+        if nm in w["ids"]:
+            w["sim"].remove(w["ids"].index(nm))
+            w["ids"].remove(nm)
+        w["log"].append(f"{_feed_tag(w)}: charge {nm} scuttled with the abort")
+    w["farm"] = None
+    if w.get("refill_catch") == FEED_SLOT:
+        w["refill_catch"] = None
+    _feed_retro_unset(w)
+    w["log"].append(f"{_feed_tag(w)} gives up: {why}"
+                    + (" (the feed moon stays where it is, the normal rules have it)" if FEED_SLOT in w["ids"] else ""))
+    w["feed"] = None
+    w["feed_cool"] = w["sim"].t + FEED_COOL
+
+def _feed_retro_check(w):
+    """2026-11-05 RETRO FEED (scope.md): DUAL RING left (NORMAL pressed -> the exit sling, C lost, a load) mid-feed ->
+    abandoned like NORMAL's give-up."""
+    fd = w.get("feed")
+    if fd and fd.get("retro") and not _feed_retro_on(w):
+        _feed_retro_end(w, "DUAL RING left mid-feed")
+
+def _feed_retro_hold_c(w):
+    """True while C's hold needs the team (hysteresis DUAL_FEED_C_HI / _LO on C's hold error); the feed waits then."""
+    fd = w.get("feed") or {}
+    if "C" not in w["ids"]:
+        return False
+    n = float(np.linalg.norm(_star_need(w)[0]))
+    if not fd.get("c_hold") and n > DUAL_FEED_C_HI:
+        fd["c_hold"] = True
+        w["log"].append(f"{_feed_tag(w)}: C's hold is off by {n:.3f} -- the team holds C first, the feed waits")
+    elif fd.get("c_hold") and n < DUAL_FEED_C_LO:
+        fd["c_hold"] = False
+        w["log"].append(f"{_feed_tag(w)}: C back on its lane ({n:.3f}) -- the team goes on with the feed")
+    return bool(fd.get("c_hold"))
+
+def _feed_retro_update(w, start=True):
+    """2026-11-05 RETRO FEED (scope.md; user: "they need to fill just like before, only flipped direction"): DUAL RING's
+    KEEP stage runs NORMAL's DEMOLITION FEED with the same triggers (RING_LOW, FEED_COOL, the farming switch, a free
+    team: no upkeep trim, C settled on its lane), flipped: F leaves the star RETROGRADE (lift_star), the apocenter catch
+    circularises it retrograde on _feed_lane_retro's lane (F joins w["retro"], so no rule fixes it prograde), the team's
+    demolition nuke breaks it there -> the debris orbits backwards. The mode stays DUAL RING: the lift is w["farm"]
+    flown by _farm_step from ships_step (no MODE_FARM), the star sling's HOLD keeps running (_feed_retro_hold_c)."""
+    sim = w["sim"]
+    t = sim.t
+    fd = w.get("feed")
+    if fd is None:
+        rf = float(w.get("ring_frac", 1.0))
+        if (not start or not w.get("farm_on", True) or w.get("herd") or w.get("feed_cool", -1e9) > t
+                or rf >= RING_LOW or FEED_SLOT in w["ids"] or w.get("refill_catch") or w.get("mode_trim") is not None
+                or w.get("sys_req") or "C" not in w["ids"] or _pair_fat(w) or _danger_moons(w)
+                or float(np.linalg.norm(_star_need(w)[0])) > DUAL_FEED_C_HI):
+            return
+        lane, why = _feed_lane_retro(w)
+        if lane is None:
+            w["feed_cool"] = t + DUAL_CHECK
+            return
+        sw, swhy = _scoop_lane(w)
+        star_ = w.get("star") or {}
+        if sw is not None and star_.get("sweeps", 0) >= DUAL_SCOOP_MAX_SWEEPS:
+            sw, swhy = None, f"{DUAL_SCOOP_MAX_SWEEPS} sweeps done this DUAL RING -- C shepherds the rest"
+        elif sw is not None:
+            star_["sweeps"] = star_.get("sweeps", 0) + 1
+        w["feed"] = dict(phase="lift", style="demolish", retro=True, t0=t, rf0=rf, lane=lane, c_hold=False, sweep=sw,
+                         polar=bool(star_.get("polar")))
+        _plane_set(w, FEED_SLOT, _polar_n(w) if star_.get("polar") else None)
+        w["home"][FEED_SLOT] = lane if sw is None else sw
+        w["log"].append(f"{_feed_tag(w)}: " + (f"SCOOP first -- sweep lane r {sw:.2f} ({swhy})" if sw is not None
+                                                  else f"no sweep ({swhy})"))
+        rs = _retro_set(w) | {FEED_SLOT}
+        w["retro"] = sorted(rs)
+        w["farm"] = dict(phase="launch", slot=FEED_SLOT, t0=t, phi=_lift_phase(w, lift_target(w, FEED_SLOT), -1.0, n_pl=_plane_n(w, FEED_SLOT)),
+                         launcher=None, nuke=None, retro=True)
+        w["log"].append(f"{_feed_tag(w)}: the ring is down to {rf * 100:.0f} % (retro {w.get('ring_retro', 0.0) * 100:.0f} %)"
+                        f" -- lifting a feed moon {_dual_word(w)} to r {lane:.2f} to break it up there ({why}); DUAL RING "
+                        f"stays on")
+        return
+    if not fd.get("retro"):
+        return
+    if not w.get("farm_on", True):
+        _feed_retro_end(w, "RING FARM OFF")
+        return
+    f = w.get("farm")
+    if f is not None:
+        if FEED_SLOT in w["ids"]:
+            w["farm"] = None
+            w["refill_catch"] = FEED_SLOT
+            w["team"].update(target=FEED_SLOT, mode="fix", cls="shape", dir=None, t0=t, J=0.0, dm=0.0, prevS={})
+            r_, v_ = _rel(w, FEED_SLOT)
+            w["log"].append(f"{_feed_tag(w)}: {FEED_SLOT} lifted (Lz {float(_cross(r_, v_)[2]):+.3f}) -- the team "
+                            f"catches it {_dual_word(w)} at the top, r {w['home'][FEED_SLOT]:.2f}")
+        elif f.get("phase") == "shot" and f.get("nuke") not in w["ids"]:
+            _feed_retro_end(w, "the charge missed the star -- no feed moon")
+        elif t - f["t0"] > FARM_TIMEOUT:
+            _feed_retro_end(w, f"the lift timed out ({FARM_TIMEOUT:.0f} su)")
+        return
+    _feed_demolish(w, fd)
+
+FREE_FEED = True
+
+def _feed_free_update(w):
+    """2026-11-12 C3 FREE FEED (Fable review, user OK): FREE runs NORMAL's DEMOLITION FEED inside the mode, the way DUAL
+    RING's KEEP stage runs the retro feed -- same triggers (RING_LOW, FEED_COOL, the farming switch, a free team), F lifted
+    PROGRADE by w["farm"] flown from ships_step (no MODE_FARM), caught on _feed_lane's lane (which now clears every moon's
+    real orbit: periapsis..apoapsis / node radii), blasted apart. FREE never pauses for a feed any more, so the user's goal
+    orbits are never handed to NORMAL; the moons coast on them while the team is busy with F."""
+    sim = w["sim"]
+    t = sim.t
+    fd = w.get("feed")
+    if fd is None:
+        rf = float(w.get("ring_frac", 1.0))
+        if (not FREE_FEED or not w.get("farm_on", True) or w.get("herd") or w.get("feed_cool", -1e9) > t
+                or rf >= RING_LOW or FEED_SLOT in w["ids"] or w.get("refill_catch") or w.get("mode_trim") is not None
+                or w.get("sys_req") or _danger_moons(w)):
+            return
+        lane, why = _feed_lane(w)
+        w["feed"] = dict(phase="lift", style="demolish", free=True, t0=t, rf0=rf, lane=lane)
+        _plane_set(w, FEED_SLOT, None)
+        w["home"][FEED_SLOT] = lane
+        w["farm"] = dict(phase="launch", slot=FEED_SLOT, t0=t, phi=_lift_phase(w, lift_target(w, FEED_SLOT), 1.0,
+                                                                                n_pl=_plane_n(w, FEED_SLOT)),
+                         launcher=None, nuke=None)
+        w["log"].append(f"RING FEED (free): the ring is down to {rf * 100:.0f} % -- lifting a feed moon to r {lane:.2f} "
+                        f"to break it up there ({why}); FREE stays on, the goal orbits stay held")
+        return
+    if not fd.get("free"):
+        return
+    if not w.get("farm_on", True):
+        _feed_free_end(w, "RING FARM OFF")
+        return
+    dz = _danger_moons(w)
+    if dz and min(dz, key=dz.get) != FEED_SLOT:
+        _feed_free_end(w, f"{min(dz, key=dz.get)} is heading for the star -- the feed yields")
+        return
+    f = w.get("farm")
+    if f is not None:
+        if FEED_SLOT in w["ids"]:
+            w["farm"] = None
+            w["refill_catch"] = FEED_SLOT
+            w["team"].update(target=FEED_SLOT, mode="fix", cls="shape", dir=None, t0=t, J=0.0, dm=0.0, prevS={})
+            w["log"].append(f"RING FEED (free): {FEED_SLOT} lifted -- the team catches it at the top, r "
+                            f"{w['home'][FEED_SLOT]:.2f}")
+        elif f.get("phase") == "shot" and f.get("nuke") not in w["ids"]:
+            _feed_free_end(w, "the charge missed the star -- no feed moon")
+        elif t - f["t0"] > FARM_TIMEOUT:
+            _feed_free_end(w, f"the lift timed out ({FARM_TIMEOUT:.0f} su)")
+        return
+    _feed_demolish(w, fd)
+
+def _feed_free_end(w, why):
+    """End a FREE feed early (logged): a charge in flight is scuttled, the catch dropped, FEED_COOL as after any feed."""
+    f = w.get("farm") or {}
+    nm = f.get("nuke")
+    if nm is not None and (nm in w["ids"] or nm in w["nukes"]):
+        w["nukes"].pop(nm, None)
+        if nm in w["ids"]:
+            w["sim"].remove(w["ids"].index(nm))
+            w["ids"].remove(nm)
+    w["farm"] = None
+    if w.get("refill_catch") == FEED_SLOT:
+        w["refill_catch"] = None
+    w["feed"] = None
+    w["feed_cool"] = w["sim"].t + FEED_COOL
+    w["log"].append(f"RING FEED (free): {why}")
+
+def _feed_demolish(w, fd):
+    """DEMOLITION FEED phases: lift (MODE_FARM lifts F, the team catches it on FEED_LANE) -> break (the team's demolition
+    nuke; ships_step treats F as a demolition target) -> done when F is gone. The team never pushes F for the feed."""
+    sim = w["sim"]
+    t = sim.t
+    there = FEED_SLOT in w["ids"]
+    done = None
+    rv = bool(fd.get("retro"))
+    tag = _feed_tag(w) if rv else "RING FEED"
+    md_ok = ((w.get("mode", MODE_NORMAL) in DUAL_KINDS) if rv else
+             (w.get("mode", MODE_NORMAL) == MODE_FREE) if fd.get("free") else (w.get("mode", MODE_NORMAL) == MODE_NORMAL))
+    if fd.get("free"):
+        tag = "RING FEED (free)"
+    if fd["phase"] == "lift":
+        if there and not w.get("refill_catch") and md_ok and fd.get("sweep") is not None:
+            r_, v_ = _rel(w, FEED_SLOT)
+            slots = [b[0] for b in bodies(w)[1:5]]
+            if FEED_SLOT in slots:
+                fd.update(phase="sweep", t_sw=t, t_mark=t, out_mark=_scoop_out(w), out0=_scoop_out(w), n_orb=0,
+                          m_sw0=float(_pp(w, FEED_SLOT).m))
+                w["log"].append(f"{_feed_tag(w)}: F caught {_dual_word(w)} on the sweep lane, r {float(np.linalg.norm(r_)):.2f}"
+                                f" (orbit a {_orbit_a(w, FEED_SLOT)[0]:.2f}) -- SWEEPING the stray retro material "
+                                f"({100.0 * _scoop_out(w):.1f} %)")
+            else:
+                _scoop_drop(w, fd, f"no grain-counter slot for F (bodies {slots}) -- no sweep")
+        elif there and not w.get("refill_catch") and md_ok:
+            fd.update(phase="break", t1=t)
+            r_, v_ = _rel(w, FEED_SLOT)
+            w["log"].append(f"{tag}: feed moon caught at r {float(np.linalg.norm(r_)):.2f} -- "
+                            + (f"{_dual_word(w)} (Lz {float(_cross(r_, v_)[2]):+.3f}, orbit a {_orbit_a(w, FEED_SLOT)[0]:.2f}) -- "
+                               if rv else "") + "blasting it apart")
+        elif not there and md_ok and t - fd["t0"] > 5.0:
+            done = "the lift missed -- no feed moon"
+    elif fd["phase"] in ("sweep", "drop") and not there:
+        done = f"the feed moon was lost in the {fd['phase']}"
+    elif fd["phase"] == "sweep":
+        _scoop_sweep(w, fd)
+    elif fd["phase"] == "drop":
+        if (not fd.get("xfer") and fd.get("t_round") is None
+                and float(np.linalg.norm(_scoop_drop_need(w, fd)[0])) < DUAL_SCOOP_CIRC):
+            fd["t_round"] = t
+        if not fd.get("xfer") and ((fd.get("t_round") is not None and t - fd["t_round"] > DUAL_SCOOP_SETTLE)
+                                   or t - fd.get("t_arr", t) > DUAL_SCOOP_ROUND_T):
+            fd.update(phase="break", t1=t)
+            r_, v_ = _rel(w, FEED_SLOT)
+            w["log"].append(f"{tag}: feed moon on the retro ring lane at r {float(np.linalg.norm(r_)):.2f} (orbit a "
+                            f"{_orbit_a(w, FEED_SLOT)[0]:.2f}, Lz {float(_cross(r_, v_)[2]):+.3f}; scooped "
+                            f"{(_pp(w, FEED_SLOT).m - fd['m_sw0']) * 1e4 if 'm_sw0' in fd else 0.0:.3f}e-4) -- blasting it apart")
+        elif fd.get("xfer") and t - fd["t_x"] > DUAL_SCOOP_XFER_MAX * 0.5 * _scoop_period(
+                w, 0.5 * (float(fd["x_q"]) + float(fd["lane"]))):
+            _scoop_drop(w, fd, "the drop is overdue")
+    elif not there:
+        done = (f"feed moon broken up after {t - fd['t1']:.0f} su -- its fragments go round the "
+                + (("polar ring" if w.get("mode") == MODE_POLAR else "retrograde ring backwards") if rv else "outer ring"))
+    if done is None and fd["phase"] != "sweep" and t - fd.get("t_drop", fd["t0"]) > FEED_DEMO_TIMEOUT:
+        done = f"gives up after {FEED_DEMO_TIMEOUT:.0f} su" + (" (the feed moon stays where it is)" if there else "")
+    if done is not None:
+        w["log"].append(f"{tag}: {done}")
+        w["feed"] = None
+        w["feed_cool"] = t + FEED_COOL
+        if rv:
+            _feed_retro_unset(w)
 
 def _feed_update(w):
     """RING FEED state machine (scope 2026-10-22). Returns the moon the team must push now, or None."""
     sim = w["sim"]
     fd = w.get("feed")
     if fd is None:
-        if (not w.get("farm_on", True) or w.get("mode", MODE_NORMAL) != MODE_NORMAL or w.get("herd")
-                or w.get("ring_frac", 1.0) >= RING_LOW or w.get("feed_cool", -1e9) > sim.t):
+        rf = w.get("ring_frac", 1.0)
+        if (w.get("farm_on", True) and w.get("mode", MODE_NORMAL) == MODE_NORMAL and not w.get("refill_catch")
+                and w["team"].get("target") is None and refill_slot(w) is not None
+                and sim.t >= w.get("refill_next", -1.0)):
+            w["refill_next"] = sim.t + REFILL_COOL
+            slot = refill_slot(w)
+            w["log"].append(f"AUTO REFILL: slot {slot} is empty and the team is free -- lifting a new {slot}")
+            _mode_set(w, MODE_FARM, target=slot)
             return None
+        if (not w.get("farm_on", True) or w.get("mode", MODE_NORMAL) != MODE_NORMAL or w.get("herd")
+                or w.get("feed_cool", -1e9) > sim.t):
+            return None
+        if FEED_STYLE == "demolish":
+            tmf = w["team"]
+            if (rf >= RING_LOW or FEED_SLOT in w["ids"] or w.get("refill_catch")
+                    or (tmf.get("target") is not None and tmf.get("cls") not in ("trim", "shape"))):
+                return None
+            if tmf.get("target") is not None:
+                w["log"].append(f"RING FEED interrupts the team's {tmf.get('cls')} job on {tmf.get('target')}")
+                tmf.update(target=None, mode=None, cls=None, dir=None, J=0.0, dm=0.0, prevS={})
+            lane, why = _feed_lane(w)
+            w["feed"] = dict(phase="lift", style="demolish", t0=sim.t, rf0=rf, lane=lane)
+            w["home"][FEED_SLOT] = lane
+            w["log"].append(f"RING FEED: the ring is down to {rf * 100:.0f} % -- lifting a feed moon to r {lane:.2f} "
+                            f"to break it up there ({why})")
+            _mode_set(w, MODE_FARM, target=FEED_SLOT)
+            return None
+        if rf >= RING_LOW:
+            if (FEED_STYLE != "plunge" or rf >= FEED_OPP or w.get("refill_catch")
+                    or not all(n in w["ids"] for n in FEED_PAIR) or sim.t < w.get("opp_next", -1.0)):
+                return None
+            w["opp_next"] = sim.t + FEED_OPP_EVERY
+            imp = max(FEED_PAIR, key=lambda n: _pp(w, n).m)
+            tgt = [n for n in FEED_PAIR if n != imp][0]
+            if any(float(np.linalg.norm(_rel(w, n)[0])) > R_EXIT for n in FEED_PAIR):
+                return None
+            best = _plunge_window(w, imp, tgt, [q for q in PLUNGE_QS if q <= FEED_OPP_Q])
+            if best is None:
+                return None
+            r0, _ = _rel(w, imp)
+            rn0 = float(np.linalg.norm(r0))
+            mu0 = float(sim.particles[0].m)
+            fd = w["feed"] = dict(phase="flip", sub="brake", style="plunge", imp=imp, tgt=tgt, t1=sim.t, tw0=sim.t,
+                                  next_plan=sim.t, merges0=w["n_merge"], nuked=[], q=best[0], va=best[2],
+                                  h_t=rn0 * best[2], E_t=-mu0 / (rn0 + best[0]), opp=True)
+            w["log"].append(f"RING FEED (opportunistic): ring at {rf * 100:.0f} %, a good window -- braking {imp} to "
+                            f"dive to {best[0]:.2f} into {tgt} (predicted crossing {math.degrees(best[1]):+.0f} deg)")
+            return imp
         fd = w["feed"] = dict(phase="gather", t0=sim.t)
         w["log"].append(f"RING FEED: the ring is down to {w.get('ring_frac', 1.0) * 100:.0f} % -- the team will crash "
                         f"two moons into it")
     if not w.get("farm_on", True):
         w["log"].append("RING FEED stopped (RING FARM OFF)")
         w["feed"] = None
+        return None
+    if fd.get("style") == "demolish":
+        _feed_demolish(w, fd)
         return None
     if fd["phase"] == "gather":
         missing = [n for n in FEED_PAIR if n not in w["ids"]]
@@ -1905,18 +5511,25 @@ def _feed_update(w):
             _mode_set(w, MODE_FARM, target=missing[0])
             w["log"].append(f"RING FEED: lifting a new {missing[0]} off the star first (auto refill)")
             return None
+        if FEED_STYLE == "plunge":
+            imp = max(FEED_PAIR, key=lambda n: _pp(w, n).m)
+            tgt = [n for n in FEED_PAIR if n != imp][0]
+            fd.update(phase="flip", sub="window", style="plunge", imp=imp, tgt=tgt, t1=sim.t, tw0=sim.t,
+                      next_plan=sim.t, merges0=w["n_merge"], nuked=[])
+            w["log"].append(f"RING FEED: PLUNGE -- waiting for the window to drop {imp} past the star into {tgt}")
+            return imp
         imp = min(FEED_PAIR, key=lambda n: _pp(w, n).m)
         tgt = [n for n in FEED_PAIR if n != imp][0]
-        fd.update(phase="flip", sub="tilt", imp=imp, tgt=tgt, t1=sim.t, merges0=w["n_merge"])
-        w["log"].append(f"RING FEED: tipping {imp}'s orbit over (lasers, sideways only) until it flies backwards -- "
-                        f"then a STAR DIVE into {tgt} if the timing works, else head-on")
+        fd.update(phase="flip", sub="raise", imp=imp, tgt=tgt, t1=sim.t, merges0=w["n_merge"])
+        w["log"].append(f"RING FEED: FAR TURN -- pushing {imp} out to {FLIP_R_FAR} where it is slow, turning it round "
+                        f"there, then a STAR DIVE into {tgt} on the way back in")
     if fd["phase"] != "flip":
         return None
     imp, tgt = fd["imp"], fd["tgt"]
     if imp not in w["ids"] or tgt not in w["ids"]:
         if w["n_merge"] > fd.get("merges0", 0):
-            how = ("STAR-DIVE" if fd.get("sub") in ("brake", "coast", "burn", "fly") else
-                   "MID-FLIP" if fd.get("sub") == "tilt" else "HEAD-ON")
+            how = ("STAR-DIVE" if fd.get("sub") == "guide" else
+                   "MID-FLIP" if fd.get("sub") in ("raise", "out", "turn", "fall") else "HEAD-ON")
             w["log"].append(f"RING FEED: {how} CRASH after {sim.t - fd['t1']:.1f} sim units -- the debris goes into "
                             f"the ring")
         else:
@@ -1925,7 +5538,7 @@ def _feed_update(w):
         w["feed"] = None
         w["feed_cool"] = sim.t + FEED_COOL
         return None
-    if sim.t - fd["t1"] > FEED_TIMEOUT:
+    if sim.t - fd["t1"] > FEED_TIMEOUT and fd.get("sub") != "window":
         w["log"].append(f"RING FEED gives up: no crash after {FEED_TIMEOUT:.0f} sim units")
         w["feed"] = None
         w["feed_cool"] = sim.t + FEED_COOL
@@ -1933,45 +5546,227 @@ def _feed_update(w):
     sub = fd["sub"]
     r, v = _rel(w, imp)
     rn = float(np.linalg.norm(r))
-    if sub in ("brake", "coast", "burn", "fly") and peri(w, imp) < ROCHE_R + 0.02:
+    if rn > R_EXIT or float(np.linalg.norm(_rel(w, tgt)[0])) > R_EXIT:
+        return _feed_quit(w, f"{imp if rn > R_EXIT else tgt} is out of reach (beyond {R_EXIT:.1f})")
+    if sub in ("window", "brake", "plunge", "oberth"):
+        return _plunge_update(w, fd, imp, tgt, r, v, rn)
+    if sub == "guide" and fd.get("style") == "plunge":
+        if sim.t > fd["t_hit"] + DIVE_LATE:
+            return _feed_quit(w, f"the side attack missed {tgt}")
+        return imp
+    if sub == "guide" and peri(w, imp) < ROCHE_R + 0.02:
         fd["sub"] = "aim"
         w["log"].append(f"RING FEED: the dive went too deep ({peri(w, imp):.2f}) -- pulling {imp} out, head-on instead")
         return imp
-    if sub == "tilt" and _inc(w, imp) > 165.0:
-        fd.update(sub="wait", t_wait=sim.t, next_plan=sim.t + 2.0)
-        w["log"].append(f"RING FEED: {imp} flies backwards -- waiting {DIVE_DR} outside {tgt}'s lane for a dive window")
+    mu_s = float(sim.particles[0].m)
+    lz = float(r[0] * v[1] - r[1] * v[0])
+    if sub == "raise":
+        el = kepler.elements(r, v, mu_s)
+        if el is None or el[0] * (1.0 + el[1]) >= FLIP_R_FAR:
+            fd["sub"] = "out"
+            w["log"].append(f"RING FEED: {imp} is on its way out to {FLIP_R_FAR} -- coasting up")
+    elif sub == "out":
+        if float(r @ v) <= 0.0:
+            th0 = np.array([-r[1], r[0], 0.0]) / max(math.hypot(r[0], r[1]), 1e-9)
+            fd.update(sub="turn", vt0=abs(float(v @ th0)), sgn=1.0 if lz > 0.0 else -1.0)
+            w["log"].append(f"RING FEED: {imp} at the far point ({rn:.2f}, sideways speed {fd['vt0']:.2f}) -- turning it round")
+    elif sub == "turn":
+        if lz * fd["sgn"] < 0.0 and abs(lz) > 0.8 * fd["vt0"] * rn:
+            fd.update(sub="fall", t_fall=sim.t, next_plan=sim.t)
+            w["log"].append(f"RING FEED: {imp} flies backwards -- falling in, the dive is calculated on the way")
+    elif sub == "fall":
+        if sim.t >= fd["next_plan"]:
+            fd["next_plan"] = sim.t + DIVE_PLAN_EVERY
+            pl = _dive_pick(w, imp, tgt)
+            if pl is not None:
+                fd.update(sub="guide", plan=pl, t_dive=sim.t, t_hit=sim.t + pl["tof"], g_next=-1.0, dv=np.zeros(3))
+                w["log"].append(f"RING FEED: STAR DIVE -- {imp} on a backwards intercept of {tgt}: hit in "
+                                f"{pl['tof']:.1f} sim units at {pl['vrel']:.2f}, closest to the star {pl['q']:.2f}, "
+                                f"speed change {pl['dv']:.2f}")
+            elif float(r @ v) > 0.0 and sim.t - fd["t_fall"] > 2.0:
+                fd.update(sub="wait", t_wait=sim.t, next_plan=sim.t + 0.5)
+                w["log"].append(f"RING FEED: no dive on the way in -- waiting {DIVE_DR} outside {tgt}'s lane")
     elif sub == "wait":
         if sim.t - fd["t_wait"] > DIVE_WAIT_MAX:
             fd["sub"] = "aim"
             w["log"].append("RING FEED: no dive window -- head-on instead")
         elif sim.t >= fd["next_plan"]:
             fd["next_plan"] = sim.t + DIVE_PLAN_EVERY
-            pl = _dive_plan(w, imp, tgt)
+            pl = _dive_pick(w, imp, tgt)
             if pl is not None:
-                fd.update(sub="brake", plan=pl, t_dive=sim.t)
-                w["log"].append(f"RING FEED: STAR DIVE -- {imp} brakes to {pl['f']:.2f} of orbit speed, dives to "
-                                f"{pl['q']:.2f} from the star, burns {pl['dvo']:.2f} there; predicted hit on {tgt} at "
-                                f"{pl['vrel']:.2f} in {pl['t_hit']:.1f} sim units")
-    elif sub == "brake":
-        pl = fd["plan"]
-        _, dn = _dive_law(r[None], v[None], 0.0, np.array([pl["f"]]), np.array([pl["vc0"]]), 1.0)
-        if float(dn[0]) <= 0.02 or peri(w, imp) <= pl["q"] + 0.02:
-            fd["sub"] = "coast"
-    elif sub == "coast":
-        pl = fd["plan"]
-        if rn < DIVE_RBURN and pl["dvo"] > 0.0:
-            fd.update(sub="burn", t_burn=sim.t, burn_T=pl["dvo"] / pl["amax"])
-        elif sim.t - fd["t_dive"] > DIVE_FLY_MAX or (rn > float(np.linalg.norm(_rel(w, tgt)[0])) + 0.6
-                                                     and float(r @ v) > 0.0 and sim.t - fd["t_dive"] > 1.0):
-            fd["sub"] = "fly"; fd["t_fly"] = sim.t
-    elif sub == "burn":
-        if sim.t - fd["t_burn"] > fd["burn_T"] or (rn > DIVE_RBURN and float(r @ v) > 0.0):
-            fd.update(sub="fly", t_fly=sim.t)
-            w["log"].append(f"RING FEED: burn at the star done ({imp} at {rn:.2f}, speed {float(np.linalg.norm(v)):.2f})")
-    elif sub == "fly":
-        if sim.t - fd["t_dive"] > DIVE_FLY_MAX:
+                fd.update(sub="guide", plan=pl, t_dive=sim.t, t_hit=sim.t + pl["tof"], g_next=-1.0, dv=np.zeros(3))
+                w["log"].append(f"RING FEED: STAR DIVE -- {imp} on a backwards intercept of {tgt}: hit in "
+                                f"{pl['tof']:.1f} sim units at {pl['vrel']:.2f}, closest to the star {pl['q']:.2f}, "
+                                f"speed change {pl['dv']:.2f} (re-aimed every {DIVE_GUIDE_EVERY} by the same math)")
+    elif sub == "guide":
+        if sim.t > fd["t_hit"] + DIVE_LATE:
             fd["sub"] = "aim"
             w["log"].append(f"RING FEED: the dive missed {tgt} -- head-on instead")
+    return imp
+
+def _feed_quit(w, why):
+    w["log"].append(f"RING FEED gives up: {why}")
+    w["feed"] = None
+    w["feed_cool"] = w["sim"].t + FEED_COOL
+    return None
+
+def _plunge_predict(w, imp, tgt, q, t_brake):
+    """PLUNGE by calculation: brake at mid-brake onto the ellipse apoapsis-here / periapsis q, half an orbit to q,
+    PLUNGE_NUKES nukes' dv prograde there, universal-Kepler coast out to the target's distance; the target by Kepler.
+    -> (miss angle at the crossing, apoapsis speed) or None."""
+    mu = float(w["sim"].particles[0].m)
+    ri, vi = _rel(w, imp)
+    rt, vt = _rel(w, tgt)
+    r0, v0 = kepler.propagate(ri, vi, 0.5 * t_brake, mu)
+    rn = float(np.linalg.norm(r0))
+    if q >= rn:
+        return None
+    rh = r0 / rn
+    hv = _cross(r0, v0)
+    hh = hv / max(float(np.linalg.norm(hv)), 1e-12)
+    th = _cross(hh, rh)
+    a = 0.5 * (rn + q)
+    va = math.sqrt(mu * (2.0 / rn - 1.0 / a))
+    t_half = math.pi * math.sqrt(a ** 3 / mu)
+    vp = math.sqrt(mu * (2.0 / q - 1.0 / a))
+    m = _pp(w, imp).m
+    dvn = 0.0
+    for _ in range(PLUNGE_NUKES):
+        J = min(J_NUKE_MAX, 0.9 * m * V_EJ)
+        m -= J / V_EJ
+        dvn += J / max(m, 1e-12)
+    rp, vpv = -rh * q, -th * (vp + dvn)
+    R_t = float(np.linalg.norm(rt))
+    t_lo, t_hi = 0.0, None
+    for k in range(1, 81):
+        x, _ = kepler.propagate(rp, vpv, 0.05 * k, mu)
+        if float(np.linalg.norm(x)) >= R_t:
+            t_lo, t_hi = 0.05 * (k - 1), 0.05 * k
+            break
+    if t_hi is None:
+        return None
+    for _ in range(18):
+        tm_ = 0.5 * (t_lo + t_hi)
+        x, _ = kepler.propagate(rp, vpv, tm_, mu)
+        t_lo, t_hi = (tm_, t_hi) if float(np.linalg.norm(x)) < R_t else (t_lo, tm_)
+    xc, _ = kepler.propagate(rp, vpv, t_hi, mu)
+    xt, _ = kepler.propagate(rt, vt, 0.5 * t_brake + t_half + t_hi, mu)
+    miss = (math.atan2(xc[1], xc[0]) - math.atan2(xt[1], xt[0]) + math.pi) % (2.0 * math.pi) - math.pi
+    return miss, va
+
+def _plunge_aim(w, fd, imp, tgt, r, v, t_p):
+    """AIM THE NUKES (calculation): from where the moon will be at the blasts (Kepler), Lambert to the target's future
+    position for each flight time; the nukes' push goes along the needed change (fastest hit within their reach)."""
+    sim = w["sim"]
+    mu = float(sim.particles[0].m)
+    tb = max(t_p - PLUNGE_LEAD, 0.0) + 0.25
+    rb, vb = kepler.propagate(r, v, tb, mu)
+    rt, vt = _rel(w, tgt)
+    m = _pp(w, imp).m
+    cap = 0.0
+    for _ in range(PLUNGE_NUKES):
+        J = min(J_NUKE_MAX, 0.9 * m * V_EJ); m -= J / V_EJ; cap += J / max(m, 1e-12)
+    best = None
+    for tof in PLUNGE_TOF:
+        rtf, vtf = kepler.propagate(rt, vt, tb + float(tof), mu)
+        sol = kepler.lambert(rb, rtf, float(tof), mu, retro=False)
+        if sol is None:
+            continue
+        dvv = sol[0] - vb
+        dv = float(np.linalg.norm(dvv))
+        if dv > cap * 1.1:
+            continue
+        vrel = float(np.linalg.norm(sol[1] - vtf))
+        if best is None or vrel > best["vrel"]:
+            best = dict(tof=float(tof), dv=dv, dir=dvv / max(dv, 1e-12), vrel=vrel)
+    if best is None:
+        fd["ob_dir"], fd["ob_dv"] = None, cap
+    else:
+        fd.update(ob_dir=best["dir"], ob_dv=best["dv"], ob_vrel=best["vrel"], t_hit=sim.t + tb + best["tof"])
+
+def _plunge_window(w, imp, tgt, qs):
+    """The deepest periapsis in qs whose predicted crossing is within PLUNGE_WIN of the target -> (q, miss, va) or None."""
+    mu = float(w["sim"].particles[0].m)
+    r, v = _rel(w, imp)
+    rn = float(np.linalg.norm(r))
+    amax = 2.0 * F_LASER / _pp(w, imp).m * DIVE_EFF
+    for q in qs:
+        a = 0.5 * (rn + q)
+        dvb = abs(float(np.linalg.norm(v)) - math.sqrt(mu * (2.0 / rn - 1.0 / a)))
+        pr = _plunge_predict(w, imp, tgt, q, dvb / amax)
+        if pr is not None and abs(pr[0]) < PLUNGE_WIN:
+            return q, pr[0], pr[1]
+    return None
+
+def _plunge_update(w, fd, imp, tgt, r, v, rn):
+    """PLUNGE phase machine (scope.md 2026-10-24): window -> brake -> plunge -> oberth -> guide (Lambert, prograde)."""
+    sim = w["sim"]
+    sub = fd["sub"]
+    mu = float(sim.particles[0].m)
+    if sub == "window":
+        if sim.t - fd["tw0"] > PLUNGE_WAIT_MAX:
+            return _feed_quit(w, f"no plunge window in {PLUNGE_WAIT_MAX:.0f} sim units")
+        if sim.t >= fd["next_plan"]:
+            fd["next_plan"] = sim.t + DIVE_PLAN_EVERY
+            best = _plunge_window(w, imp, tgt, PLUNGE_QS)
+            if best is not None:
+                fd.update(sub="brake", q=best[0], va=best[2], t1=sim.t,
+                          h_t=rn * best[2], E_t=-mu / (rn + best[0]))
+                w["log"].append(f"RING FEED: PLUNGE window -- braking {imp} to dive to {best[0]:.2f} from the star "
+                                f"(predicted crossing {math.degrees(best[1]):+.0f} deg from {tgt})")
+    elif sub == "brake":
+        need = _feed_need(w, imp)[0]
+        if float(np.linalg.norm(need)) < 0.01 or kepler.periapsis(r, v, mu) <= fd["q"] + 0.01:
+            fd["sub"] = "plunge"
+            w["log"].append(f"RING FEED: brake done -- {imp} falls toward the star (periapsis "
+                            f"{kepler.periapsis(r, v, mu):.2f}), ships to its tail")
+    elif sub == "plunge":
+        el = kepler.elements(r, v, mu)
+        if el is None or float(r @ v) > 0.0:
+            if fd.get("ob_dir") is None:
+                return _feed_quit(w, f"{imp} passed the star before the nukes were aimed")
+            fd["sub"] = "oberth"
+            fd["t_ob"] = sim.t
+        else:
+            a, e, E, n = el
+            t_p = (2.0 * math.pi - (E - e * math.sin(E))) / n
+            if t_p <= PLUNGE_PREP and sim.t >= fd.get("aim_next", -1.0):
+                fd["aim_next"] = sim.t + DIVE_GUIDE_EVERY
+                _plunge_aim(w, fd, imp, tgt, r, v, t_p)
+            if t_p <= PLUNGE_LEAD:
+                fd["sub"] = "oberth"
+                fd["t_ob"] = sim.t
+                if fd.get("ob_dir") is None:
+                    w["log"].append(f"RING FEED: OBERTH -- {imp} at {rn:.2f}: no aimed hit in reach, nukes straight ahead")
+                else:
+                    w["log"].append(f"RING FEED: OBERTH -- {imp} at {rn:.2f}, {t_p:.2f} su before periapsis: nukes aimed "
+                                    f"for {fd['ob_dv']:.2f} -> hit {tgt} in {fd['t_hit'] - sim.t:.2f} su at "
+                                    f"{fd['ob_vrel']:.2f}")
+    elif sub == "oberth":
+        if float(r @ v) > 0.0 and (len(fd["nuked"]) >= PLUNGE_NUKES or sim.t - fd.get("t_ob", sim.t) > 1.0) \
+                and not any(nk["target"] == imp for nk in w["nukes"].values()):
+            ri, vi = r, v
+            rt, vt = _rel(w, tgt)
+            amax = 2.0 * F_LASER / _pp(w, imp).m * PLUNGE_EFF
+            best = None
+            for tof in PLUNGE_TOF:
+                rtf, vtf = kepler.propagate(rt, vt, float(tof), mu)
+                sol = kepler.lambert(ri, rtf, float(tof), mu, retro=False)
+                if sol is None:
+                    continue
+                V1, V2 = sol
+                dv = float(np.linalg.norm(V1 - vi))
+                if dv > amax * float(tof):
+                    continue
+                vrel = float(np.linalg.norm(V2 - vtf))
+                if best is None or vrel > best["vrel"]:
+                    best = dict(tof=float(tof), dv=dv, vrel=vrel)
+            if best is None:
+                return _feed_quit(w, f"no side-attack path from {imp} to {tgt} after the Oberth burn")
+            fd.update(sub="guide", retro=False, plan=best, t_dive=sim.t, t_hit=sim.t + best["tof"], g_next=-1.0,
+                      dv=np.zeros(3))
+            w["log"].append(f"RING FEED: SIDE ATTACK -- {imp} at {float(np.linalg.norm(v)):.2f} after the burn: hit "
+                            f"{tgt} in {best['tof']:.2f} su at {best['vrel']:.2f}, speed change {best['dv']:.2f}")
     return imp
 
 def _feed_need(w, T):
@@ -1985,20 +5780,44 @@ def _feed_need(w, T):
     th = _cross([0.0, 0.0, 1.0], rh)
     th /= max(float(np.linalg.norm(th)), 1e-9)
     vh = v / max(float(np.linalg.norm(v)), 1e-9)
+    if sub == "window":
+        return np.zeros(3), -vh, "now"
+    if sub == "brake":
+        hv = _cross(r, v)
+        th_ = _cross(hv / max(float(np.linalg.norm(hv)), 1e-12), rh)
+        mu = float(st.m)
+        vt_d = fd["h_t"] / rn
+        vr_d = -math.sqrt(max(2.0 * (fd["E_t"] + mu / rn) - vt_d * vt_d, 0.0))
+        need = th_ * vt_d + rh * vr_d - v
+        return need, (need if float(np.linalg.norm(need)) > 1e-9 else -vh), "now"
+    if sub == "plunge":
+        d = fd.get("ob_dir")
+        return np.zeros(3), (vh if d is None else d), "now"
+    if sub == "oberth":
+        d = fd.get("ob_dir")
+        d = vh if d is None else d
+        return d * fd.get("ob_dv", 1.0), d, "now"
     if sub in ("wait", "aim") and fd.get("tgt") in w["ids"]:
         a_t = float(np.linalg.norm(_rel(w, fd["tgt"])[0])) + (DIVE_DR if sub == "wait" else 0.0)
         vw = -th * math.sqrt(max(st.m, 1e-9) * max(2.0 / rn - 1.0 / a_t, 0.0))
         need = vw - v
         return need, need, "now"
-    if sub == "brake":
-        pl = fd["plan"]
-        a, dn = _dive_law(r[None], v[None], 0.0, np.array([pl["f"]]), np.array([pl["vc0"]]), 1.0)
-        need = a[0] / max(float(np.linalg.norm(a[0])), 1e-12) * float(dn[0])
-        return need, need, "now"
-    if sub == "burn":
+    if sub == "guide" and fd.get("tgt") in w["ids"]:
+        sim = w["sim"]
+        if sim.t >= fd.get("g_next", -1.0):
+            fd["g_next"] = sim.t + DIVE_GUIDE_EVERY
+            fd["dv"] = _dive_guide(w, T, fd["tgt"], fd["t_hit"], fd.get("retro", True))
+        need = fd["dv"]
+        return need, (need if float(np.linalg.norm(need)) > 1e-9 else vh), "now"
+    if sub == "raise":
         return vh, vh, "now"
-    if sub in ("coast", "fly"):
+    if sub in ("out", "fall"):
         return np.zeros(3), vh, "now"
+    if sub == "turn":
+        th_ = np.array([-r[1], r[0], 0.0]) / max(math.hypot(r[0], r[1]), 1e-9) * fd.get("sgn", 1.0)
+        vt_now = v - float(v @ rh) * rh
+        need = -fd.get("vt0", 0.0) * th_ - vt_now
+        return need, (need if float(np.linalg.norm(need)) > 1e-9 else vh), "now"
     vc = math.sqrt(max(st.m, 1e-9) / rn)
     dv = -vc * th - v
     dn = float(np.linalg.norm(dv))
@@ -2117,6 +5936,7 @@ def ships_step(w, h, grabbed=()):
                 light_push(w, bn, fd * J)
                 w["log"].append(f"STAR FLARE: {bn} caught the CME (cos {cang:.2f}, J {J:.1e})")
         f["applied"] = True
+    _feed_retro_check(w)
     rc = w.get("refill_catch")
     if rc and rc not in w["ids"]:
         w["refill_catch"] = None
@@ -2135,6 +5955,12 @@ def ships_step(w, h, grabbed=()):
             continue
         x = np.array(_pp(w, nm).xyz)
         tg = nk["target"]
+        if nk.get("deflect"):
+            if nk.get("go") is not None and sim.t > nk["go"]:
+                detonate(w, nm, x, "DEFLECTOR, one frame after the shatter")
+            elif nk.get("go") is None and sim.t - nk["t0"] > nk["tmax"]:
+                detonate(w, nm, x, "timer: DEFLECTOR without a shatter")
+            continue
         if tg in w["ids"]:
             pt = _pp(w, tg)
             surf = float(np.linalg.norm(x - np.array(pt.xyz))) - pt.r
@@ -2165,29 +5991,68 @@ def ships_step(w, h, grabbed=()):
             _herd_step(w, h)
         w["E_ext"] += energy(w) - e0
         return
-    if w.get("mode") in (MODE_FARM, MODE_ROSETTE) and w.get("race"):
+    upkeep = _mode_upkeep(w)
+    if w.get("mode") in (MODE_FARM, MODE_ROSETTE) + TRACK_MODES and w.get("race"):
         _race_off(w, f"mode {w.get('mode')}")
     if w.get("mode") == MODE_FARM:
         _farm_step(w, h)
         w["E_ext"] += energy(w) - e0
         return
-    if w.get("mode") == MODE_ROSETTE:
+    rf_on = _feed_retro_on(w) and not upkeep
+    rf_c = rf_on and _feed_retro_hold_c(w)
+    if rf_on and not rf_c and w.get("farm") is not None:
+        _farm_step(w, h)
+        w["E_ext"] += energy(w) - e0
+        return
+    rf_team = rf_on and not rf_c and FEED_SLOT in w["ids"]
+    refill_c = w.get("mode") in DUAL_KINDS and (w.get("star") or {}).get("phase") == "refill"
+    if refill_c and not upkeep and (w.get("farm") or {}).get("slot") == "C":
+        _farm_step(w, h)
+        w["E_ext"] += energy(w) - e0
+        return
+    if w.get("mode") == MODE_ROSETTE and not upkeep:
         _rosette_step(w, h)
         w["E_ext"] += energy(w) - e0
         return
+    ff_team = False
+    if w.get("mode") == MODE_FREE and not upkeep and FREE_FEED:
+        _feed_free_update(w)
+        fdf = w.get("feed") or {}
+        if fdf.get("free") and w.get("farm") is not None:
+            _farm_step(w, h)
+            w["E_ext"] += energy(w) - e0
+            return
+        ff_team = bool(fdf.get("free")) and FEED_SLOT in w["ids"]
+    if w.get("mode") in TRACK_MODES and not upkeep and not ff_team:
+        _form_step(w, h)
+        w["E_ext"] += energy(w) - e0
+        return
     tm = w["team"]
-    moons = [b[0] for b in bodies(w)[1:] if b[0] not in grabbed and kind(b[0]) == "moon"
-             and b[3] >= MIN_MASS * w["mass0"].get(b[0], b[3])]
+    demo_open = sim.t >= w.get("demo_ok_t", DEMO_COOL) and float(w.get("ring_frac", 1.0)) < DEMO_ROOM
+    imp = (w.get("feed") or {}).get("imp")
+    xs0 = np.array(sim.particles[0].xyz)
+    far = {b[0] for b in bodies(w)[1:] if float(np.linalg.norm(np.asarray(b[1]) - xs0)) > R_EXIT}
+    moons = [b[0] for b in bodies(w)[1:] if b[0] not in grabbed and b[0] not in far and kind(b[0]) == "moon"
+             and (b[3] >= MIN_MASS * w["mass0"].get(b[0], b[3]) or not demo_open or b[0] == imp
+                  or (b[0] == FEED_SLOT and _scoop_busy(w)))]
+    if ff_team:
+        moons = [nm for nm in moons if nm == FEED_SLOT]
     errs = {}
     for nm in moons:
         p = _pp(w, nm)
         errs[nm] = (orbit_err(w, *_xv(p), p.m, target_a(w, nm)), size_err(w, nm))
-    small = [b[0] for b in bodies(w)[1:] if b[0] not in grabbed and b[3] < MIN_MASS * w["mass0"].get(b[0], b[3])]
+    small = [b[0] for b in bodies(w)[1:] if b[0] not in grabbed
+             and b[3] < (_c_min_mass(w) if b[0] == "C" else MIN_MASS) * w["mass0"].get(b[0], b[3])
+             and demo_open and b[0] != imp and not (b[0] == FEED_SLOT and _scoop_busy(w))]
+    fdd = w.get("feed") or {}
+    if (fdd.get("style") == "demolish" and fdd.get("phase") == "break" and FEED_SLOT in w["ids"]
+            and FEED_SLOT not in grabbed and FEED_SLOT not in small):
+        small.insert(0, FEED_SLOT)
     danger = {}
     fdv = w.get("feed") or {}
     for nm in moons:
         q = peri(w, nm)
-        if (nm == fdv.get("imp") and fdv.get("sub") in ("brake", "coast", "burn", "fly")
+        if (nm == fdv.get("imp") and fdv.get("sub") in ("guide", "brake", "plunge", "oberth")
                 and q > ROCHE_R + 0.02):
             continue
         if q < DANGER_Q:
@@ -2197,7 +6062,8 @@ def ships_step(w, h, grabbed=()):
     coast = bool(w.get("coast", False))
     lo = w.get("mode_c_lo", PAIR_C_LO)
     hi = w.get("mode_c_hi", PAIR_C_HI)
-    pair_off = ps is not None and not coast and ps[1] > math.radians(60.0) and not (lo <= ps[0] <= hi)
+    pair_off = (ps is not None and not coast and ps[1] > math.radians(60.0) and not (lo <= ps[0] <= hi)
+                and pair_entry(w) is None)
     pair_far = ps is None or ps[1] > math.radians(60.0)
     pair_off_start = pair_off and not (lo - PAIR_HYST <= ps[0] <= hi + PAIR_HYST)
 
@@ -2208,12 +6074,30 @@ def ships_step(w, h, grabbed=()):
         return (nm in danger or errs[nm][0] > 2.0 * D_SHAPE or size_bad
                 or (pair_off_start and nm == PAIR[0]))
 
-    star_mode = w.get("mode") == MODE_STAR
-    star_phase = w.get("star", {}).get("phase", "")
+    star_mode = w.get("mode") in STAR_KINDS and not upkeep and not rf_team and not refill_c
+    if star_mode and w.get("mode") in DUAL_KINDS and (w.get("star") or {}).get("stage") == "keep" and \
+            (pair_off_start or tm.get("target") == PAIR[0] and tm.get("mode") == "fix" and pair_off):
+        star_mode = False
+        if tm.get("mode") == "star":
+            tm.update(target=None, mode=None, cls=None)
+    if star_mode and _danger_moons(w):
+        star_mode = False
+    star_phase = (w.get("star") or {}).get("phase", "")
     if star_mode:
-        want = "C" if star_phase in ("brake", "catch", "hold") and "C" in w["ids"] else None
+        smn = (w.get("star") or {}).get("moon", "C")
+        want = smn if (star_phase in ("brake", "boost", "catch", "hold", "circ", "coast")
+                       or (star_phase == "plunge" and (w.get("star") or {}).get("H"))) and smn in w["ids"] else None
         tm["target"] = want
         tm["mode"] = "star" if want else None
+    if (refill_c and w.get("refill_catch") == "C" and tm.get("target") != "C" and "C" not in danger
+            and "C" not in grabbed):
+        tm.update(target="C", mode="fix", cls="shape", dir=None, t0=sim.t, J=0.0, dm=0.0, prevS={})
+    if (rf_team and w.get("refill_catch") == FEED_SLOT and tm.get("target") != FEED_SLOT and not danger
+            and FEED_SLOT not in grabbed):
+        tm.update(target=FEED_SLOT, mode="fix", cls="shape", dir=None, t0=sim.t, J=0.0, dm=0.0, prevS={})
+    if (rf_team and (w.get("feed") or {}).get("phase") == "drop" and tm.get("target") != FEED_SLOT and not danger
+            and FEED_SLOT not in grabbed):
+        tm.update(target=FEED_SLOT, mode="fix", cls="shape", dir=None, t0=sim.t, J=0.0, dm=0.0, prevS={})
     feeding = False
     if not star_mode and w.get("mode", MODE_NORMAL) == MODE_NORMAL:
         fi = _feed_update(w)
@@ -2249,13 +6133,37 @@ def ships_step(w, h, grabbed=()):
         if [n for n in danger if n != T] and T not in danger:
             w["log"].append(f"TEAM leaves {T}: {min((n for n in danger if n != T), key=danger.get)} is heading for the star")
             T = tm["target"] = None
+    if (fdd.get("style") == "demolish" and fdd.get("phase") == "break" and FEED_SLOT in w["ids"]
+            and FEED_SLOT not in grabbed and not danger and not star_mode
+            and not (T == FEED_SLOT and tm.get("mode") == "demolish")):
+        if T is not None:
+            w["log"].append(f"TEAM leaves {T} for the feed moon")
+        T = None
     if T is None and small and not star_mode:
         T = small[0]
         tm.update(target=T, mode="demolish", dir=None, t0=sim.t, J=0.0, dm=0.0, prevS={})
-        w["log"].append(f"TEAM: {T} is down to {_pp(w, T).m / w['mass0'].get(T, 1.0) * 100:.0f} % -- blasting it "
+        w["log"].append(f"TEAM: blasting the feed moon {T} apart on the outer ring" if T == FEED_SLOT else
+                        f"TEAM: {T} is down to {_pp(w, T).m / w['mass0'].get(T, 1.0) * 100:.0f} % -- blasting it "
                         f"apart for the ring (its lane then waits for a new moon)")
     demo = tm.get("mode") == "demolish" and T is not None
-    if (T is not None and not demo and not star_mode and not feeding and T not in danger and errs[T][0] < D_SHAPE
+    if T is not None and tm.get("mode") == "trim" and _pp(w, T).m <= TRIM_LO * (mass_target(T) or 0.0):
+        w["log"].append(f"TEAM done: {T} trimmed to {_pp(w, T).m / mass_target(T) * 100:.0f} % of its design mass after "
+                        f"{sim.t - tm['t0']:.1f} sim units")
+        T = tm["target"] = None
+    if T is not None and tm.get("mode") == "trim":
+        mT = _pp(w, T).m
+        if mT < tm.get("trim_best", (1e9, 0.0))[0] * 0.98 or tm.get("trim_best_for") != (T, tm["t0"]):
+            tm["trim_best"], tm["trim_best_for"] = (mT, sim.t), (T, tm["t0"])
+    if T is not None and tm.get("mode") == "trim" and (sim.t - tm["trim_best"][1] > TRIM_TIMEOUT
+                                                          or (T in errs and errs[T][0] > TRIM_ORBIT_MAX
+                                                              and w.get("mode", MODE_NORMAL) == MODE_NORMAL)):
+        why = (f"its orbit is off by {errs[T][0]:.3f} -- that comes first" if T in errs and errs[T][0] > TRIM_ORBIT_MAX
+               else f"no progress for {TRIM_TIMEOUT:.0f} sim units")
+        w["log"].append(f"TEAM drops the trim of {T}: {why}")
+        w.setdefault("trim_drop_t", {})[T] = sim.t
+        T = tm["target"] = None
+        tm["mode"] = None
+    if (T is not None and not demo and tm.get("mode") != "trim" and not star_mode and not feeding and T not in danger and errs[T][0] < D_SHAPE
             and errs[T][1] < SIZE_TOL and not (pair_off and T == PAIR[0])):
         mm = _pp(w, T).m
         w["log"].append(f"TEAM done: {T}'s orbit is back after {sim.t - tm['t0']:.1f} sim units (pushed "
@@ -2264,20 +6172,64 @@ def ships_step(w, h, grabbed=()):
             w["refill_catch"] = None
             w["log"].append("REFILL: catch complete")
         T = tm["target"] = None
-    if T is None and errs and not star_mode:
+    busy = pair_busy(w)
+    if (T is not None and T in PAIR and busy and tm.get("mode") in ("fix", "trim") and tm.get("cls") != "danger"
+            and not star_mode and not pair_exempt(w, T)):
+        w["log"].append(f"TEAM pauses the {tm['mode']} of {T}: the pair is inside its swap window "
+                        f"({math.degrees(pair_state(w)[1]):.0f} deg apart)")
+        T = tm["target"] = None
+        tm["mode"] = None
+    hold = False
+    bj = w.get("brain_job")
+    if (bj is not None and not star_mode and not feeding and not danger and not demo
+            and w.get("mode", MODE_NORMAL) == MODE_NORMAL):
+        jk, jn = bj
+        if jk == "hold":
+            hold = True
+            if T is not None and tm.get("mode") in ("fix", "trim"):
+                T = tm["target"] = None
+                tm["mode"] = None
+        elif jn in errs and (T != jn or tm.get("mode") != jk):
+            mt = mass_target(jn) or 0.0
+            useful = (errs[jn][0] > D_SHAPE or errs[jn][1] > SIZE_TOL) if jk == "fix" else _pp(w, jn).m > TRIM_LO * mt
+            if useful and not (busy and jn in PAIR):
+                T = jn
+                tm.update(target=T, mode=jk, cls="shape" if jk == "fix" else "trim", dir=None, t0=sim.t, J=0.0,
+                          dm=0.0, prevS={})
+    if (T is None and errs and not star_mode and not feeding and not hold and not danger and not busy
+            and w.get("mode", MODE_NORMAL) == MODE_NORMAL and pair_over_budget(w) in errs
+            and errs[pair_over_budget(w)][0] <= TRIM_ORBIT_MAX
+            and sim.t - w.get("trim_drop_t", {}).get(pair_over_budget(w), -1e9) > TRIM_RETRY):
+        T = pair_over_budget(w)
+        tm.update(target=T, mode="trim", cls="trim", dir=None, t0=sim.t, J=0.0, dm=0.0, prevS={})
+        w["log"].append(f"TEAM trims {T} first: the pair weighs {(_pp(w, PAIR[0]).m + _pp(w, PAIR[1]).m) * 1e4:.2f}e-4 "
+                        f"(budget {PAIR_BUDGET * 1e4:.1f}e-4) -- down to {TRIM_LO * 100:.0f} % of its design")
+    if T is None and errs and not star_mode and not hold:
         best, cls = None, None
         if danger:
             best, cls = min(danger, key=danger.get), "danger"
         else:
-            sh = [n for n in errs if needs_fix(n)]
+            sh = [n for n in errs if needs_fix(n) and not (busy and n in PAIR and not pair_exempt(w, n))]
             if sh:
-                best, cls = max(sh, key=lambda n: errs[n][0] + errs[n][1]), "shape"
+                best, cls = max(sh, key=lambda n: errs[n][0] + errs[n][1] + (0.2 if n in PAIR and pair_exempt(w, n) else 0.0)), "shape"
         if best is not None:
             T = best
             tm.update(target=T, mode="fix", cls=cls, dir=None, t0=sim.t, J=0.0, dm=0.0, prevS={})
             w["log"].append(f"TEAM takes {T} ({cls}{f': its orbit dips to {danger[T]:.2f} from the star' if cls == 'danger' else ''}): "
                             f"orbit off by {errs[T][0]:.3f} (speed units), size {errs[T][1] * 100:.2f} % off its target")
-    if T is None and not star_mode and w.get("mode", MODE_NORMAL) == MODE_NORMAL and all(sn in w["ids"] for sn in SHIPS):
+    if T is None and errs and not star_mode and not feeding and not hold and w.get("mode", MODE_NORMAL) == MODE_NORMAL:
+        fat = [n for n in errs if mass_target(n) and _pp(w, n).m > TRIM_HI * mass_target(n) and not (busy and n in PAIR)]
+        over = None if busy else pair_over_budget(w)
+        if over is not None and over in errs:
+            fat = [over]
+        if fat:
+            T = max(fat, key=lambda n: _pp(w, n).m / mass_target(n))
+            tm.update(target=T, mode="trim", cls="trim", dir=None, t0=sim.t, J=0.0, dm=0.0, prevS={})
+            w["log"].append(f"TEAM trims {T}: {_pp(w, T).m / mass_target(T) * 100:.0f} % of its design mass -- lasers "
+                            f"from both sides down to {TRIM_LO * 100:.0f} %")
+    trim = tm.get("mode") == "trim" and T is not None
+    burn_shr = _burn_trim(w, T) if trim else None
+    if T is None and not star_mode and not hold and w.get("mode", MODE_NORMAL) == MODE_NORMAL and all(sn in w["ids"] for sn in SHIPS):
         _race_update(w)
     elif w.get("race"):
         _race_off(w, f"the team is needed for {T}" if T is not None else
@@ -2285,9 +6237,13 @@ def ships_step(w, h, grabbed=()):
     stations = {}
     need = np.zeros(3)
     gate = "now"
-    if demo:
+    if demo and T == FEED_SLOT and fdd.get("style") == "demolish" and fdd.get("phase") == "break":
+        nxt = _feed_blast_dir(w, fdd, T)
+    elif demo:
         vrel = _rel(w, T)[1]
         nxt = vrel / max(float(np.linalg.norm(vrel)), 1e-9)
+    elif trim:
+        nxt = _rel(w, T)[0]
     elif T is not None:
         need, nxt, gate = team_need(w, T)
     if T is not None:
@@ -2310,7 +6266,8 @@ def ships_step(w, h, grabbed=()):
         prevS = tm.setdefault("prevS", {})
         for i, sn in enumerate(SHIPS):
             di = d * math.cos(TEAM_ANG) + up * math.sin(TEAM_ANG) * (1.0 if i == 0 else -1.0)
-            rel = -D_STAND * di
+            rel = (_trim_param(w, T, i, phis=_c_trim_phis(w) if burn_shr is not None else None)[0] if trim
+                   else -D_STAND * di)
             vrel = (rel - prevS[sn]) / h if sn in prevS and h > 0.0 else np.zeros(3)
             prevS[sn] = rel
             stations[sn] = (xT + rel, vT + _clip(vrel, V_CLOSE), aT)
@@ -2321,6 +6278,8 @@ def ships_step(w, h, grabbed=()):
         en, emx = push_eff(w, T)
         effok, nukeok = en >= EFF_MIN * emx, en >= EFF_NUKE * emx
     nuke_out = any(nk["target"] == T for nk in w["nukes"].values()) if T is not None else True
+    trim_fire = trim and all(sn in w["ids"] and float(np.linalg.norm(np.array(_pp(w, sn).xyz) - stations[sn][0]))
+                             < 2.0 * FIRE_TOL for sn in SHIPS)
     for sn in SHIPS:
         s = w["ships"][sn]
         if sn not in w["ids"]:
@@ -2352,9 +6311,42 @@ def ships_step(w, h, grabbed=()):
             pT = _pp(w, T)
             xT = np.array(pT.xyz)
             off = float(np.linalg.norm(x - stations[sn][0]))
-            f = xT - x
+            hitp, pn_ = _plume_hit(w, T, x)
+            if trim and burn_shr is not None and (w.get("star") or {}).get("stage") == "keep":
+                rT = xT - np.array(sim.particles[0].xyz)
+                n_c = _plane_n(w, "C")
+                if n_c is None:
+                    rT[2] = 0.0
+                else:
+                    rT = rT - n_c * float(rT @ n_c)
+                hitp = xT - DUAL_KEEP_AIM * pT.r * rT / max(float(np.linalg.norm(rT)), 1e-9)
+                f = hitp - x
+            elif trim:
+                f = hitp - x
+            else:
+                f = xT - x
             fn = float(np.linalg.norm(f))
             fh = f / max(fn, 1e-9)
+            if trim:
+                if trim_fire:
+                    oc = x - xT
+                    bq = float(oc @ fh)
+                    disc = bq * bq - float(oc @ oc) + pT.r * pT.r
+                    if disc > 0.0:
+                        hitp = x + fh * (-bq - math.sqrt(disc))
+                        jet = (hitp - xT) / max(float(np.linalg.norm(hitp - xT)), 1e-9)
+                    else:
+                        jet = -fh
+                    s0 = TRIM_P["share"] if burn_shr is None else burn_shr
+                    shr = s0 if SHIPS.index(sn) == 0 else 1.0 - s0
+                    bp = (DUAL_BURN_POWER if (T == "C" and w.get("mode") in DUAL_KINDS
+                                              and (w.get("star") or {}).get("stage") == "burn") else 1.0)
+                    Jm, dm = laser_push(w, T, fh * (2.0 * shr * F_LASER * h * bp), recoil=TRIM_RECOIL, jet=jet, cone=TRIM_CONE)
+                    tm["J"] += Jm; tm["dm"] += dm
+                    s["laser"], s["beam"], s["pw"] = True, (hitp if disc > 0.0 else xT - fh * pT.r), 1.0
+                else:
+                    s["laser"], s["beam"] = False, None
+                continue
             if demo:
                 if (not nuke_out and tm.get("reload", 0.0) <= sim.t and off < 2.0 * FIRE_TOL
                         and not _star_blocks(w, x, xT)):
@@ -2369,7 +6361,30 @@ def ships_step(w, h, grabbed=()):
                     sim.add(m=NUKE_M, r=NUKE_R, x=float(xn[0]), y=float(xn[1]), z=float(xn[2]),
                             vx=float(vn[0]), vy=float(vn[1]), vz=float(vn[2]))
                     w["ids"].append(nm)
-                    w["nukes"][nm] = dict(target=T, Jfull=DEMO_OVER * Q_STAR * 2.0 * pT.m / (V_EJ * DEMO_FRAC), t0=sim.t, prev=None, fuse=0.0, near=0.03)
+                    over = FEED_DEMO_OVER if T == FEED_SLOT else DEMO_OVER
+                    w["nukes"][nm] = dict(target=T, Jfull=over * Q_STAR * 2.0 * pT.m / (V_EJ * DEMO_FRAC), t0=sim.t, prev=None, fuse=0.0, near=0.03)
+                    if T == FEED_SLOT:
+                        w["nukes"][nm]["Jset"] = FEED_DEMO_E * Q_STAR * 2.0 * pT.m / V_EJ
+                        o2 = [o for o in SHIPS if o != sn and o in w["ids"]]
+                        if DEFLECT and o2:
+                            p2 = _pp(w, o2[0])
+                            x2, v2 = np.array(p2.xyz), np.array(p2.vxyz)
+                            ahead = xT + vT * tf + aim * (pT.r * (1.0 + DEFLECT_AHEAD) + FUSE)
+                            vd = (ahead - x2) / max(tf, 1e-3)
+                            if float(np.linalg.norm(vd - v2)) <= 2.0 * NUKE_V:
+                                w["n_nuke"] += 1
+                                dnm = f"nuke{w['n_nuke']}"
+                                ud = (vd - v2) / max(float(np.linalg.norm(vd - v2)), 1e-9)
+                                xd = x2 + ud * 2.0 * (SHIP_R + NUKE_R)
+                                sim.add(m=NUKE_M, r=NUKE_R, x=float(xd[0]), y=float(xd[1]), z=float(xd[2]),
+                                        vx=float(vd[0]), vy=float(vd[1]), vz=float(vd[2]))
+                                w["ids"].append(dnm)
+                                w["nukes"][dnm] = dict(target=T, Jfull=DEFLECT_J * w["nukes"][nm]["Jfull"], t0=sim.t,
+                                                       prev=None, deflect=True, go=None, tmax=tf + 1.0)
+                                w["log"].append(f"NUKE {dnm} (DEFLECTOR) launched by {o2[0]} at the point ahead of {T} "
+                                                f"(arrives with {nm} in {tf:.2f} su)")
+                            else:
+                                w["log"].append(f"DEFLECTOR skipped: {o2[0]} cannot reach the point ahead of {T} in time")
                     tm["reload"] = sim.t + NUKE_RELOAD
                     nuke_out = True
                     w["log"].append(f"NUKE {nm} (demolition, sized to just break it) launched by {sn} at {T}")
@@ -2379,8 +6394,14 @@ def ships_step(w, h, grabbed=()):
                 continue
             aim_ok = (needn > 0.0 and float(fh @ dnow) > (FIRE_COS if gate == "eff" else FIRE_COS_NOW)
                       and not _star_blocks(w, x, xT))
+            fdn = w.get("feed") or {}
+            ob = feeding and fdn.get("sub") == "oberth" and T == fdn.get("imp")
             nuke_due = (needn > NUKE_DV and tm.get("reload", 0.0) <= sim.t and not star_mode
-                        and T != w.get("refill_catch") and not feeding)
+                        and T != w.get("refill_catch") and not feeding
+                        and not (T == FEED_SLOT and _scoop_busy(w)))
+            if ob:
+                nuke_due = s.get("reload", 0.0) <= sim.t and sn not in fdn["nuked"]
+                nuke_out = False
             hold = nuke_due and off < 2.0 * FIRE_TOL and aim_ok
             on_at = COAST_DV if gate == "eff" else 0.25 * COAST_DV
             lit = needn > (0.5 * on_at if s["laser"] else on_at) and (effok or s["laser"])
@@ -2388,7 +6409,7 @@ def ships_step(w, h, grabbed=()):
             if pact is not None:
                 lit = _gate(lit, pact["laser"]) and needn > 0.0
                 nuke_ok_here = _gate(nukeok, pact["nuke"])
-            star_go = (not star_mode) or w.get("star", {}).get("allow", False)
+            star_go = (not star_mode) or (w.get("star") or {}).get("allow", False)
             fire = aim_ok and lit and fn < 1.6 * D_STAND and not nuke_out and not hold and star_go
             if (s["laser"] and not fire and aim_ok and not nuke_out and fn < 1.6 * D_STAND
                     and needn > 0.25 * COAST_DV and star_go):
@@ -2396,12 +6417,12 @@ def ships_step(w, h, grabbed=()):
             if fire:
                 Jf = min(F_LASER * h, 0.5 * pT.m * needn * max(float(fh @ dnow), 0.0))
                 if Jf > 0.0:
-                    Jm, dm = light_push(w, T, fh * Jf)
+                    Jm, dm = laser_push(w, T, fh * Jf, jet=pn_, cone=TRIM_CONE)
                     tm["J"] += Jm; tm["dm"] += dm
                     needn = max(needn - Jm / pT.m, 0.0)
-                s["beam"] = xT - fh * pT.r
+                s["beam"] = hitp
                 s["pw"] = Jf / (F_LASER * h)
-            if nuke_due and nuke_ok_here and not nuke_out and off < 2.0 * FIRE_TOL and aim_ok:
+            if nuke_due and (nuke_ok_here or ob) and not nuke_out and off < (4.0 if ob else 2.0) * FIRE_TOL and aim_ok:
                 vT = np.array(pT.vxyz)
                 Pb = xT - dnow * (pT.r + FUSE)
                 tf = float(np.linalg.norm(Pb - x)) / NUKE_V
@@ -2412,9 +6433,12 @@ def ships_step(w, h, grabbed=()):
                     aim /= max(float(np.linalg.norm(aim)), 1e-9)
                 fp = _sky_frac(pT.r, pT.r + FUSE)
                 dvw = needn * NUKE_SHARE
+                if ob:
+                    dvw = fdn.get("ob_dv", needn) / PLUNGE_NUKES
                 Jw = min(pT.m * dvw / (1.0 + dvw / V_EJ), J_NUKE_MAX)
                 if pact is not None:
                     Jw = min(Jw * pact["yscale"], J_NUKE_MAX)
+                Jw = min(Jw, NUKE_SAFE * 2.0 * Q_STAR * pT.m / V_EJ)
                 w["n_nuke"] += 1
                 nm = f"nuke{w['n_nuke']}"
                 vn = v + aim * NUKE_V
@@ -2423,9 +6447,13 @@ def ships_step(w, h, grabbed=()):
                         vx=float(vn[0]), vy=float(vn[1]), vz=float(vn[2]))
                 w["ids"].append(nm)
                 w["nukes"][nm] = dict(target=T, Jfull=Jw / fp, t0=sim.t, prev=None)
+                if ob:
+                    w["nukes"][nm]["Jset"] = Jw
                 s["reload"] = sim.t + NUKE_RELOAD
                 tm["reload"] = sim.t + NUKE_RELOAD
                 nuke_out = True
+                if ob:
+                    fdn["nuked"].append(sn)
                 w["log"].append(f"NUKE {nm} launched by {sn} at {T} ({fn:.2f} away, yield for dv {Jw / pT.m:.3f})")
         if fire and not s["laser"]:
             s["t_on"] = sim.t
@@ -2473,7 +6501,8 @@ def _grains_init(n):
 
 def _reset(api, s, why):
     s["w"] = new_world()
-    P, V = _grains_init(GW * GH)
+    P, V = (EXT["grains_init"] or _grains_init)(GW * GH)
+    P[np.random.default_rng(7).random(P.shape[0], dtype=np.float32) >= RING_FILL0, 3] = 0.0
     s["gpos"].write(P.tobytes())
     s["gvel"].write(V.tobytes())
     Z = np.zeros((EW * EW, 4), dtype="f4")
@@ -2488,7 +6517,7 @@ def _reset(api, s, why):
         print("ringbox: REBOUND NOT INSTALLED -- nothing moves", file=sys.stderr)
     else:
         print(f"ringbox: {why} -- REBOUND {rebound.__version__} IAS15, star + {N_MOONS} moons "
-              f"(GM {', '.join('%.0e' % m[2] for m in MOONS)}), {GW * GH} grains, box half-width {BOX_W:.1f}",
+              f"(GM {', '.join('%.0e' % m[2] for m in MOONS)}), {N_RING0} ring grains in a pool of {GW * GH}, box half-width {BOX_W:.1f}",
               file=sys.stderr)
 
 def setup(api):
@@ -2499,6 +6528,7 @@ def setup(api):
     s["gvel"] = api.texture2d((GW, GH), "rgba32f", nearest=True)
     s["k_spawn"] = api.kernel("ring.comp", "SPAWN")
     s["k_spawnr"] = api.kernel("ring.comp", "SPAWNR")
+    s["k_shift"] = api.kernel("ring.comp", "SHIFT")
     s["epos"] = api.texture2d((EW, EW), "rgba32f", nearest=True)
     s["evel"] = api.texture2d((EW, EW), "rgba32f", nearest=True)
     c = api.ctx.texture((16, 1), 1, dtype="u4")
@@ -2508,15 +6538,155 @@ def setup(api):
     g4.filter = (moderngl.NEAREST, moderngl.NEAREST)
     g4.write(np.zeros(RING_GRID_N * RING_GRID_N, dtype=np.uint32).tobytes())
     s["grid"], s["grid_pending"], s["grid_t"] = g4, False, 0.0
+    cd = api.ctx.texture((RING_GRID_N, RING_GRID_N), 1, dtype="f4")
+    cd.write(np.zeros(RING_GRID_N * RING_GRID_N, dtype=np.float32).tobytes())
+    s["catd"], s["cat_seed"] = cd, 0
+    rd = api.ctx.texture((RAD_NB, RAD_ROWS), 1, dtype="u4")
+    rd.filter = (moderngl.NEAREST, moderngl.NEAREST)
+    rd.write(np.zeros(RAD_ROWS * RAD_NB, dtype=np.uint32).tobytes())
+    pk = api.ctx.texture((RAD_NB, PACK_ROWS), 1, dtype="f4")
+    pk.write(np.concatenate([np.zeros(RAD_NB), np.ones(RAD_NB), np.ones(RAD_NB), np.zeros(RAD_NB), np.zeros(RAD_NB),
+                             np.ones(RAD_NB), np.full(RAD_NB, PLANE_T0)]).astype(np.float32).tobytes())
+    s["rad"], s["pack"], s["rad_pending"], s["rad_d"], s["pack_t_log"] = rd, pk, False, None, 0.0
     cw, ch = hand.canvas(api)
     s["canvas"] = (int(cw), int(ch))
     g = api.ctx.texture(s["canvas"], 1, dtype="u4")
     g.filter = (moderngl.NEAREST, moderngl.NEAREST)
     s["acc"] = g
     api.expose("u_acc", g)
+    gh = api.ctx.texture(s["canvas"], 1, dtype="u4")
+    gh.filter = (moderngl.NEAREST, moderngl.NEAREST)
+    s["acc_hot"] = gh
+    api.expose("u_accHot", gh)
+    gt = api.ctx.texture(s["canvas"], 1, dtype="u4")
+    s["acc_tag"] = gt
+    api.expose("u_accTag", gt)
+    gl_ = api.ctx.texture(s["canvas"], 1, dtype="u4")
+    gl_.filter = (moderngl.NEAREST, moderngl.NEAREST)
+    s["acc_lit"] = gl_
+    api.expose("u_accLit", gl_)
+    if EXT["setup"]:
+        EXT["setup"](api, s)
     s["t_log"] = 0.0
     s["itime"] = 0.0
     _reset(api, s, "fresh system")
+
+SAVE_VERSION = 1
+SAVE_IMAGES = ("gpos", "gvel", "epos", "evel", "cnt", "grid", "catd", "rad", "pack")
+SAVE_KEYS = ("g_off", "e_off", "e_wrapped", "e_seed", "cat_seed", "rad_d", "rad_f", "rad_fa", "rad_p", "rad_n", "rad_t",
+             "splash", "recenter_t")
+_TEX_DT = {"f4": np.float32, "u4": np.uint32, "f2": np.float16, "i4": np.int32}
+
+def _img_array(t):
+    return np.frombuffer(t.read(), dtype=_TEX_DT[t.dtype]).reshape(t.size[1], t.size[0], t.components)
+
+def _fill_missing(dst, fresh):
+    """Only ever ADDS keys: whatever a newer sim put into new_world() since the save gets its fresh default."""
+    for k, v in fresh.items():
+        if k == "sim":
+            continue
+        if k not in dst:
+            dst[k] = v
+        elif isinstance(v, dict) and isinstance(dst[k], dict):
+            _fill_missing(dst[k], v)
+
+def save_world(api):
+    """The CPU half of a save: (meta, py) -- pickle py RIGHT AWAY (it is the live world). The phone brain calls this
+    one (its GPU images are ShaderEditor's); the desktop's save_state adds the images."""
+    s = api.state
+    if any(EXT.values()):
+        raise RuntimeError("a layer on the ringbox (EXT hooks) keeps state of its own -- no save support for it yet")
+    w = s["w"]
+    if w["sim"] is None:
+        raise RuntimeError("REBOUND is not installed -- there is no world to save")
+    py = dict(w=w, s={k: s[k] for k in SAVE_KEYS if k in s})
+    held, _SAVE_HUD["text"] = _SAVE_HUD["text"], None
+    try:
+        summary = " | ".join(" ".join(line.split()) for line in _hud_text(w))
+    finally:
+        _SAVE_HUD["text"] = held
+    meta = dict(version=SAVE_VERSION, pool=[GW, GH], ew=EW, t_sim=float(w["sim"].t), summary=summary,
+                ring_pct=round(100.0 * float(w.get("ring_frac", 0.0)), 1),
+                retro_pct=round(100.0 * float(w.get("ring_retro", 0.0)), 1), mode=str(w.get("mode")))
+    return meta, py
+
+def save_state(api):
+    meta, py = save_world(api)
+    arrays = {k: _img_array(api.state[k]) for k in SAVE_IMAGES}
+    return meta, py, arrays
+
+def _check_world(meta, py):
+    if any(EXT.values()):
+        raise RuntimeError("a layer on the ringbox (EXT hooks) keeps state of its own -- no save support for it yet")
+    if int(meta.get("version", 0)) != SAVE_VERSION:
+        raise ValueError(f"save format v{meta.get('version')}, this sim reads v{SAVE_VERSION}")
+    if (py.get("w") or {}).get("sim") is None:
+        raise ValueError("the save holds no REBOUND world")
+
+def load_world(api, meta, py):
+    """The CPU half of a load (checks first, then replaces the live world); the phone brain calls this one."""
+    global STAR_LUM
+    _check_world(meta, py)
+    s = api.state
+    w = py["w"]
+    _fill_missing(w, new_world())
+    w["sim"].collision_resolve = _merge_resolver(w)
+    s["w"] = w
+    saved_s = py.get("s") or {}
+    for k in SAVE_KEYS:
+        if k in saved_s:
+            s[k] = saved_s[k]
+        else:
+            s.pop(k, None)
+    s["cnt_t"], s["cnt_pending"], s["cnt_names"] = 0.0, False, []
+    s["grid_pending"] = s["rad_pending"] = False
+    s["grab"] = dict(on=False, held=[], pv=None, vel=np.zeros(3))
+    STAR_LUM = float(w.get("star_lum", 1.0))
+    _RIDE.update(ro=None, at=None, dir=None)
+    _FLY.update(lock=None, form=False)
+    _KNOB["t"] = -1e9
+    ringbrain._B.update(t=-1e9, prev=None, ledger=None)
+    w["log"].append(f"SAVE STATE '{meta.get('slot', '?')}' loaded (saved {meta.get('saved', '?')})")
+    print(f"ringbox: SAVE STATE '{meta.get('slot', '?')}' loaded -- sim t {w['sim'].t:.0f}, {meta.get('summary', '')}",
+          file=sys.stderr)
+    return meta.get("summary", "")
+
+def load_state(api, meta, py, arrays):
+    s = api.state
+    _check_world(meta, py)
+    for k in SAVE_IMAGES:
+        a, t = arrays.get(k), s[k]
+        want = (t.size[1], t.size[0], t.components)
+        if a is None:
+            raise ValueError(f"the save has no '{k}' image")
+        if a.shape != want or a.dtype != _TEX_DT[t.dtype]:
+            raise ValueError(f"'{k}' was saved {a.shape[1]}x{a.shape[0]}, the live one is {want[1]}x{want[0]}"
+                             + (" (a different grain pool: ~/bin/ringbox-grains)" if k in ("gpos", "gvel") else ""))
+    msg = load_world(api, meta, py)
+    for k in SAVE_IMAGES:
+        s[k].write(np.ascontiguousarray(arrays[k]).tobytes())
+    return msg
+
+def fresh_state(api):
+    """`backdrop-savestate fresh` (2026-11-04): a fresh world, the same as the hand's reset."""
+    _reset(api, api.state, "fresh world (save states)")
+    return "fresh world"
+
+def empty_world():
+    """2026-11-04 EMPTY START (user: "no grain no moons"): a fresh world minus the three moons -- their slots stay, so the
+    team's AUTO REFILL lifts new ones from the star -- and an empty ring book (the slot tool saves it with zero grains)."""
+    w = new_world()
+    if w["sim"] is None:
+        return w
+    for nm in [m[0] for m in MOONS]:
+        if nm in w["ids"]:
+            w["sim"].remove(w["ids"].index(nm))
+            w["ids"].remove(nm)
+            w["heat"].pop(nm, None)
+    w.update(ring_live=0, ring_frac=0.0, mass_total0=1.0)
+    w["E0"], w["L0"] = energy(w), ang_mom(w)
+    w["log"].append("EMPTY START: no moons, no ring -- the team lifts new moons from the star")
+    return w
 
 def _pick(w, ro, rd):
     B = bodies(w)[1:]
@@ -2524,6 +6694,17 @@ def _pick(w, ro, rd):
         return None
     i, _ = hand.pick(ro, rd, [b[1] for b in B], [b[2] for b in B], PICK_SLACK)
     return None if i is None else B[i][5]
+
+def _ray_hits_star(w, ro, rd):
+    """Does the hand's ray hit the star's disc (a little slack, like the moon pick)?"""
+    st = w["sim"].particles[0]
+    oc = np.array(st.xyz) - np.asarray(ro, dtype=float)
+    tc = float(oc @ rd)
+    if tc <= 0.0:
+        return False
+    d2 = float(oc @ oc) - tc * tc
+    r = float(st.r) * 1.25
+    return d2 < r * r
 
 def _ring_point(w, ro, rd):
     """Where the hand's ray meets the ring plane (the star's z), if it does (and not absurdly far)."""
@@ -2541,7 +6722,7 @@ def _grab(api, s, xy, held, dt):
     w = s["w"]
     ro, fw, rt, up = camera()
     ro, rd = hand.ray(xy[0], xy[1], hand.canvas(api), ro, fw, rt, up, cam_fov())
-    rate = SIM_RATE
+    rate = SIM_RATE * SIM_SPEED
     if held and not g["on"]:
         k = _pick(w, ro, rd)
         g["held"] = []
@@ -2574,12 +6755,90 @@ def _grab(api, s, xy, held, dt):
                 w["log"].append(f"HAND throw {nm} at {float(np.linalg.norm(v)):.3f}")
         g["on"], g["held"], g["plow"] = False, [], None
 
+def drop_moonlets(w):
+    """MOONLETS were tried and REMOVED (2026-11-05, scope.md). A world (or save) still holding ml1..ml5 loses them
+    here, booked like THE EXIT (leave): mass -> mass_out, energy / angular momentum -> E_ext / L_ext. Without this the
+    old kind() would take them for moons."""
+    sim = w.get("sim")
+    if sim is None or not any(nm.startswith("ml") for nm in w["ids"]):
+        return
+    gone = [nm for nm in w["ids"] if nm.startswith("ml")]
+    for nm in gone:
+        leave(w, nm)
+    w["log"].append(f"MOONLETS removed from this world: {', '.join(gone)}")
+
+def drop_removed_modes(w):
+    """2026-11-05 MODE STRIP (scope.md): a world / save in a deleted mode (or with a pending request / paused resume
+    of one) goes to NORMAL, once, logged. PING-PONG leaves like a STAR SLING (C retrograde -> one sling back to
+    prograde); the deleted formations fly home by RETURN; the rest drop their mode state and go straight to normal."""
+    rq, pz = w.get("sys_req"), w.get("mode_resume")
+    if rq is not None and rq.get("want") in REMOVED_MODES:
+        w["log"].append(f"MODE request {rq['want']}: removed (2026-11-05) -- dropped")
+        w["sys_req"] = None
+    if pz is not None and pz.get("mode") in REMOVED_MODES:
+        w["log"].append(f"UPKEEP: {pz['mode']} was removed (2026-11-05) -- no resume")
+        w["mode_resume"] = None
+    md = w.get("mode", MODE_NORMAL)
+    if md not in REMOVED_MODES or w.get("sim") is None:
+        return
+    w["log"].append(f"MODE {md} was removed (2026-11-05 MODE STRIP) -- this world goes to normal")
+    w["overtake"] = w["swap"] = None
+    w["mode_trim"] = None
+    if md == MODE_PING and w.get("star") is not None:
+        w["star"].pop("pp", None)
+        w["mode"] = MODE_STAR
+        _mode_set(w, MODE_NORMAL)
+        return
+    w["star"], w["retro"] = None, None
+    w["team"].update(target=None, mode=None, cls=None, dir=None, J=0.0, dm=0.0, prevS={})
+    w["mode"] = MODE_NORMAL
+    _mode_set(w, MODE_RETURN if md in (MODE_ECC, MODE_SHEP, MODE_RES) else MODE_NORMAL)
+
+def speed_input(w, prs):
+    """SIM SPEED (2026-11-05): the remote's SPEED - / SPEED 1X / SPEED + move one stop on SPEED_LADDER."""
+    k = speed_index()
+    if prs.get("SPEED +"):
+        k += 1
+    elif prs.get("SPEED -"):
+        k -= 1
+    elif prs.get("SPEED 1X"):
+        k = SPEED_LADDER.index(1.0)
+    else:
+        return
+    speed_set(w, k)
+
+def speed_index():
+    """SIM_SPEED's stop on SPEED_LADDER."""
+    return min(range(len(SPEED_LADDER)), key=lambda i: abs(SPEED_LADDER[i] - SIM_SPEED))
+
+def speed_set(w, k):
+    """SIM SPEED: go to ladder stop k (clamped to the ladder and SPEED_MAX). The phone's top-edge swipe calls this."""
+    global SIM_SPEED
+    top = max(i for i, v in enumerate(SPEED_LADDER) if v <= SPEED_MAX)
+    v = SPEED_LADDER[max(0, min(int(k), top))]
+    if v != SIM_SPEED:
+        SIM_SPEED = v
+        _HUD["t"] = -1e9
+        w["log"].append(f"SIM SPEED {SIM_SPEED:g}x ({max(1, math.ceil(SIM_SPEED - 1e-9))} sub-steps per frame)")
+
 def step(api, dt):
+    if api.state.get("itime", 0.0) >= _GC_T.get("freeze_t", 0.0):
+        _GC_T["freeze_t"] = api.state.get("itime", 0.0) + GC_FREEZE_S
+        n_obj = len(_gc.get_objects())
+        _gc.freeze()
+        print(f"ringbox: GC freeze: {n_obj} tracked objects -> permanent ({_gc.get_freeze_count()} frozen)",
+              file=sys.stderr, flush=True)
     s = api.state
     dt = min(max(dt, 0.0), DT_MAX)
     s["itime"] += dt
     w = s["w"]
     pilot_poll(s["itime"])
+    if not os.environ.get("RINGBOX_KNOB_TRAIN"):
+        knob_poll(s["itime"])
+    drop_removed_modes(w)
+    ringbrain.tick(_SELF, w, s["itime"])
+    if not ringbrain.active():
+        knob_apply(w)
     global CAM_MODE, STAR_LUM
     if w["sim"] is not None:
         tsim = w["sim"].t
@@ -2589,32 +6848,73 @@ def step(api, dt):
         w["star_lum"], w["star_spot"] = STAR_LUM, spot
         w["flare"] = None
     inp = getattr(api, "inputs", None) or {}
+    _SAVE_HUD["text"] = inp.get("savestate_hud")
     shocks = tuple(inp.get("pad_shocks") or ()) + (0.0, 0.0)
     sl = inp.get("pad_sliders") or {}
+    cams = cam_list(w)
+    labels = [c[0] for c in cams]
     want = None
     if sl.get("cam_mode") is not None:
-        ck = max(0, min(4, int(round(float(sl["cam_mode"])))))
+        ck = max(0, min(len(CAM_PRESETS) - 1, int(round(float(sl["cam_mode"])))))
         if s.get("sl_cam") is not None and ck != s["sl_cam"]:
-            want = ck
+            want = CAM_PRESETS[ck] if CAM_PRESETS[ck] in labels else "normal"
         s["sl_cam"] = ck
     elif "sl_cam" not in s:
-        want = 1 if shocks[1] > 0.5 else 0
+        want = "portrait" if shocks[1] > 0.5 else "normal"
+        s["sl_cam"] = None
     dp = inp.get("pad_dpad") or {}
     turn = int(dp.get("RIGHT", 0)) - int(dp.get("LEFT", 0))
+    cur = s.get("cam_name", "normal")
+    src = "dpad" if turn else "slider"
     if turn:
-        want = (int(s.get("cam_preset", 0)) + turn) % len(CAM_PRESETS)
+        k = labels.index(cur) if cur in labels else 0
+        want = labels[(k + turn) % len(labels)]
+    pr = inp.get("pad_press") or {}
+    if pr.get("cam_view"):
+        cyc = [c for c in ("portrait", "normal", "COCKPIT") if c in labels]
+        want, src = (cyc[(cyc.index(cur) + 1) % len(cyc)] if cur in cyc else cyc[0]), "VIEW button"
+    if pr.get("cam_ride"):
+        cyc = [l for l, t in cams if t and t != "cockpit"]
+        if cyc:
+            want, src = (cyc[(cyc.index(cur) + 1) % len(cyc)] if cur in cyc else cyc[0]), "RIDE button"
+    if _HUD["cam"] is not None:
+        if _HUD["cam"] in labels:
+            want, src = _HUD["cam"], "map menu"
+        _HUD["cam"] = None
     if want is not None:
-        s["cam_preset"] = want
+        old_t = dict(cams).get(cur)
+        new_t = dict(cams).get(want)
+        s["cam_name"] = want
+        if not (_is_moon(w, old_t) and _is_moon(w, new_t)):
+            _RIDE.update(ro=None, at=None, dir=None)
+        CAM_MODE = ("cockpit" if new_t == "cockpit" else "pilot" if new_t == "pilot" else "ride" if new_t else
+                    "portrait" if want == "portrait" else "normal")
+        w["log"].append(f"CAM {want} ({src})")
+    xb = inp.get("xb") or {}
+    prs = xb.get("press") or {}
+    if s.get("xb_menu") is not None and int(prs.get("menu", 0)) != s["xb_menu"]:
+        back = s.get("cam_name") == "COCKPIT"
+        s["cam_name"] = s.get("cam_before_cockpit", "normal") if back else "COCKPIT"
+        if not back:
+            s["cam_before_cockpit"] = s.get("cam_name_prev", "normal")
         _RIDE.update(ro=None, at=None, dir=None)
-        CAM_MODE = "ride" if want >= 2 else ("portrait" if want == 1 else "normal")
-        w["log"].append(f"CAM {CAM_PRESETS[want]} ({'dpad' if turn else 'slider'})")
-    if CAM_MODE == "ride" and not ride_update(w, int(s.get("cam_preset", 0)), dt):
+        tgt = dict(cams).get(s["cam_name"])
+        CAM_MODE = ("cockpit" if tgt == "cockpit" else "pilot" if tgt == "pilot" else "ride" if tgt else
+                    "portrait" if s["cam_name"] == "portrait" else "normal")
+        w["log"].append(f"CAM {s['cam_name']} (xbox menu)")
+    s["xb_menu"] = int(prs.get("menu", 0))
+    if s.get("cam_name") != "COCKPIT":
+        s["cam_name_prev"] = s.get("cam_name", "normal")
+    if HUD_MENU_CAMS is None:
+        _HUD["cam_cur"] = s.get("cam_name", "normal")
+    if CAM_MODE == "ride" and not ride_update(w, dict(cams).get(s.get("cam_name")), dt):
         CAM_MODE = "normal"
+        s["cam_name"] = "normal"
     joy = inp.get("pad_joy") or {}
     mx, my = (_dz(v) for v in (joy.get(STICK_MOVE) or (0.0, 0.0)))
     lx, ly = (_dz(v) for v in (joy.get(STICK_LOOK) or (0.0, 0.0)))
     climb = int(dp.get("UP", 0)) - int(dp.get("DOWN", 0))
-    if (mx or my or lx or ly or climb) and CAM_MODE != "free":
+    if (mx or my or lx or ly or climb) and CAM_MODE not in ("free", "cockpit", "pilot"):
         ro0, fw0, _, _ = camera()
         free_engage(ro0, fw0)
         CAM_MODE = "free"
@@ -2633,8 +6933,14 @@ def step(api, dt):
             ro, fw, rt, up = camera()
             ro, rd = hand.ray(xy[0], xy[1], hand.canvas(api), ro, fw, rt, up, cam_fov())
             k = _pick(w, ro, rd)
-            if k is not None:
+            if CAM_MODE == "cockpit" and inp.get("fly") is not None:
+                fly_tap(w, ro, rd)
+            elif k is not None:
                 hand_kick(w, k, rd * BOOP_DV)
+            elif STAR_TAP_COLOUR and _ray_hits_star(w, ro, rd):
+                w["star_mode"] = (int(w.get("star_mode", 0)) + 1) % len(STAR_MODES)
+                _save_skin(w["star_mode"])
+                w["log"].append(f"STAR COLOUR {STAR_MODES[w['star_mode']]} (tap on the star)")
             else:
                 P = _ring_point(w, ro, rd)
                 if P is not None:
@@ -2642,30 +6948,16 @@ def step(api, dt):
                     rr = float(np.linalg.norm(P - np.array(w["sim"].particles[0].xyz)))
                     w["log"].append(f"HAND splash in the ring at r {rr:.2f}")
     minp = tuple((getattr(api, "inputs", None) or {}).get("mouse", (0.0,) * 7)) + (0.0,) * 7
-    if w["sim"] is not None and (int(minp[0]) == 2 or s["grab"]["on"]):
+    hud_held = (hud_drag(w, (minp[1], minp[2]), minp[3] > 0.5, hand.canvas(api)) if int(minp[0]) == 2
+                else _HUD.update(drag=None))
+    if w["sim"] is not None and (int(minp[0]) == 2 or s["grab"]["on"]) and not hud_held:
         _grab(api, s, (minp[1], minp[2]), int(minp[0]) == 2 and minp[3] > 0.5, dt)
     fire = tuple(inp.get("pad_fire") or ()) + (0.0, 0.0, 0.0)
     mode_fire = tuple(inp.get("pad_mode") or ()) + (0.0, 0.0, 0.0)
     if fire[0] > 0.5:
-        if w.get("mode", MODE_NORMAL) != MODE_NORMAL:
-            w["log"].append("STAR SLING: button ignored -- press NORMAL first")
-        elif "C" not in w["ids"]:
-            w["log"].append("STAR SLING: C is gone -- nothing to brake")
-        else:
-            _mode_set(w, MODE_STAR)
-    if fire[1] > 0.5:
-        if w.get("mode", MODE_NORMAL) != MODE_NORMAL:
-            w["log"].append("SLINGSHOT: button ignored -- press NORMAL first")
-        else:
-            _mode_set(w, MODE_SLING)
+        mode_press(w, MODE_STAR)
     if fire[2] > 0.5 and w.get("mode", MODE_NORMAL) != MODE_NORMAL:
         _mode_set(w, MODE_NORMAL)
-    if mode_fire[0] > 0.5:
-        m = w.get("mode", MODE_NORMAL)
-        if m in (MODE_NORMAL, MODE_SLING):
-            _mode_set(w, MODE_RECOVER)
-        else:
-            w["log"].append("RECOVER: button ignored -- press NORMAL first")
     if mode_fire[1] > 0.5:
         if w.get("mode", MODE_NORMAL) != MODE_NORMAL:
             w["log"].append("ROSETTE: button ignored -- press NORMAL first")
@@ -2674,52 +6966,120 @@ def step(api, dt):
     scol = sl.get("star_colour")
     if scol is not None:
         k = max(0, min(len(STAR_MODES) - 1, int(round(float(scol)))))
-        if k != int(w.get("star_mode", 0)) and s.get("sl_col") != k:
+        if s.get("sl_col") is not None and k != s["sl_col"]:
             w["star_mode"] = k
+            _save_skin(k)
             w["log"].append(f"STAR COLOUR {STAR_MODES[k]} (slider)")
         s["sl_col"] = k
     smode = sl.get("sys_mode")
     if smode is not None:
         k = max(0, min(2, int(round(float(smode)))))
         if s.get("sl_sys") is not None and k != s["sl_sys"]:
-            w["sys_req"] = dict(want=(MODE_NORMAL, MODE_SLING, MODE_ROSETTE)[k], left=False)
-            w["log"].append(f"MODE slider -> {w['sys_req']['want']}")
+            if k == 1:
+                w["log"].append("MODE slider: SLINGSHOT was removed (2026-11-05) -- ignored")
+            else:
+                w["sys_req"] = dict(want=(MODE_NORMAL, None, MODE_ROSETTE)[k], left=False)
+                w["log"].append(f"MODE slider -> {w['sys_req']['want']}")
         s["sl_sys"] = k
     rq = w.get("sys_req")
+    if rq is not None and rq.get("want") in REMOVED_MODES:
+        w["log"].append(f"MODE request {rq['want']}: removed (2026-11-05) -- ignored")
+        w["sys_req"] = rq = None
     if rq is not None:
         m = w.get("mode", MODE_NORMAL)
         if m == rq["want"]:
             w["sys_req"] = None
-        elif m == MODE_FARM:
+        elif m in (MODE_FARM, MODE_RETURN):
             pass
         elif m != MODE_NORMAL:
             if not rq["left"]:
-                _mode_set(w, MODE_RECOVER if m == MODE_SLING else MODE_NORMAL)
+                _mode_set(w, MODE_NORMAL)
                 rq["left"] = True
         elif rq["want"] == MODE_NORMAL:
             w["sys_req"] = None
         elif w["team"]["target"] is None and not w.get("herd") and not w.get("feed"):
             _mode_set(w, rq["want"])
             w["sys_req"] = None
-    if float(inp.get("pad_refill", 0.0) or 0.0) > 0.5:
-        if w.get("mode", MODE_NORMAL) != MODE_NORMAL:
-            w["log"].append("REFILL: button ignored -- abort the current mode first")
-        elif w.get("refill_catch"):
-            w["log"].append(f"REFILL: finish the {w['refill_catch']} catch first")
-        else:
-            slot = refill_slot(w)
-            if slot is None:
-                w["log"].append("REFILL: A/B/C are all alive -- nothing to fill")
-            else:
-                _mode_set(w, MODE_FARM, target=slot)
     if float(inp.get("pad_star_tint", 0.0) or 0.0) > 0.5:
         w["star_mode"] = (int(w.get("star_mode", 0)) + 1) % len(STAR_MODES)
+        _save_skin(w["star_mode"])
         w["log"].append(f"STAR COLOUR {STAR_MODES[w['star_mode']]}")
-    h = dt * SIM_RATE
-    phys_step(w, h)
-    ships_step(w, h, grabbed=[nm for nm, _ in s["grab"]["held"]] if s["grab"]["on"] else ())
-    _mode_update(w)
-    cool(w, dt)
+    if (inp.get("pad_press") or {}).get("HUD"):
+        hud_button(w)
+    xbe = _xb_edges(s, xb)
+    if CAM_MODE != "cockpit" and w["sim"] is not None:
+        vdown = bool(int((xb.get("btn") or {}).get("view", 0)))
+        vh = s.setdefault("xb_view_hold", dict(t=0.0, fired=False, was=False))
+        if vdown:
+            vh["t"] = vh["t"] + dt if vh["was"] else 0.0
+            if vh["t"] >= FREE_EXIT_HOLD and not vh["fired"] and w.get("mode") == MODE_FREE:
+                vh["fired"] = True
+                w["log"].append("FREE: VIEW held -- leaving, the moons fly home")
+                mode_press(w, MODE_NORMAL)
+        elif vh["was"] and not vh["fired"]:
+            if w.get("mode") == MODE_FREE:
+                w["free_map"] = not w.get("free_map", True)
+                w["log"].append(f"FREE: map {'open (editing)' if w['free_map'] else 'closed (goals still held)'}")
+            else:
+                w["free_map"] = True
+                mode_press(w, MODE_FREE)
+        if not vdown:
+            vh["fired"] = False
+        vh["was"] = vdown
+        if (inp.get("pad_press") or {}).get("FREE"):
+            mode_press(w, MODE_NORMAL if w.get("mode") == MODE_FREE else MODE_FREE)
+        if w.get("mode") == MODE_FREE and w.get("free_map", True):
+            free_input(w, xb, xbe, dt)
+    for bid, md_ in (("WEAVE", MODE_WEAVE), ("DUAL RING", MODE_DUAL), ("POLAR RING", MODE_POLAR)):
+        if (inp.get("pad_press") or {}).get(bid):
+            mode_press(w, md_)
+    for k, bid in enumerate(("star_white", "star_orange", "star_red", "SKIN PHONE", "SKIN LASER", "SKIN RADAR")):
+        if (inp.get("pad_press") or {}).get(bid) and int(w.get("star_mode", 0)) != k:
+            w["star_mode"] = k
+            _save_skin(k)
+            w["log"].append(f"STAR COLOUR {STAR_MODES[k]} (button)")
+    if (inp.get("pad_press") or {}).get("SKIN LOUD") and "loud" in STAR_MODES:
+        k = STAR_MODES.index("loud")
+        if int(w.get("star_mode", 0)) != k:
+            w["star_mode"] = k
+            _save_skin(k)
+            w["log"].append(f"STAR COLOUR {STAR_MODES[k]} (button)")
+    drop_moonlets(w)
+    speed_input(w, inp.get("pad_press") or {})
+    nsub = max(1, int(math.ceil(SIM_SPEED - 1e-9)))
+    dts = dt / nsub
+    h = dt * SIM_RATE * SIM_SPEED / nsub
+    start = {b[0]: np.array(b[1], dtype=float) for b in bodies(w)} if w["sim"] is not None else {}
+    for sub in range(nsub):
+        if CAM_MODE == "cockpit" and w["sim"] is not None:
+            if inp.get("fly") is not None:
+                player_fly_step(w, inp["fly"], dts, h, s["itime"])
+            else:
+                player_step(w, xb, dts, h, s["itime"])
+        else:
+            if _FLY["on"]:
+                _PLAYER["beam"] = None
+                if PLAYER in w["ships"]:
+                    w["ships"][PLAYER]["laser"] = False
+            _FLY["on"] = False
+            if inp.get("xb_auto") is not None and w["sim"] is not None:
+                autopilot_step(w, inp["xb_auto"], dts, h, s["itime"])
+        phys_step(w, h)
+        if PLAYER in w["ids"]:
+            _PLAYER["ro"] = np.array(_pp(w, PLAYER).xyz)
+        ships_step(w, h, grabbed=[nm for nm, _ in s["grab"]["held"]] if s["grab"]["on"] else ())
+        losslog.tick(_SELF, w, s)
+        _mode_update(w)
+        cool(w, dts * SIM_SPEED)
+        if w["sim"] is not None and w["sim"].t - s.get("recenter_t", -1e9) >= RECENTER_EVERY:
+            s["recenter_t"] = w["sim"].t
+            dsh = recenter(api, w)
+            if dsh is not None:
+                start = {k: v - dsh for k, v in start.items()}
+    if CAM_MODE == "pilot" and _PLAYER["ro"] is not None:
+        ridep_update(dt)
+    else:
+        _RIDEP["fw"] = None
     for line in w["log"]:
         print("ringbox: " + line, file=sys.stderr)
     w["log"].clear()
@@ -2733,10 +7093,16 @@ def step(api, dt):
         mo[j, :3], mo[j, 3], mr[j], mh[j] = b[1], b[3], b[2], b[4]
     star_m = B[0][3] if B else 1.0
     star_r = B[0][2] if B else STAR_R
+    if EXT["pre_frame"]:
+        star_r = EXT["pre_frame"](api, s, w, star_m) or star_r
     grid_now = 0
     if s["grid_pending"]:
         counts = np.frombuffer(s["grid"].read(), dtype=np.uint32).reshape(RING_GRID_N, RING_GRID_N)
         w["ring_cells"] = ring_cells_from_counts(counts)
+        cell = 2.0 * RING_GRID_HALF / RING_GRID_N
+        full = N_RING0 / RING_GRID_SAMPLE * cell * cell / (math.pi * (R_OUT ** 2 - R_IN ** 2))
+        if s.get("catd") is not None:
+            s["catd"].write((counts.astype(np.float32) / np.float32(full)).tobytes())
         s["grid"].write(np.zeros(RING_GRID_N * RING_GRID_N, dtype=np.uint32).tobytes())
         s["grid_pending"] = False
     else:
@@ -2748,8 +7114,17 @@ def step(api, dt):
         raw = np.frombuffer(s["cnt"].read(), dtype=np.uint32).astype(np.float64)
         s["cnt"].write(np.zeros(16, dtype=np.uint32).tobytes())
         s["cnt_pending"] = False
-        w["ring_live"] = raw[0] * CNT_SAMPLE
-        w["ring_frac"] = w["ring_live"] / (GW * GH)
+        w["ring_alive"] = raw[0] * CNT_SAMPLE
+        w["ring_live"] = raw[6] * CNT_SAMPLE
+        w["ring_frac"] = w["ring_live"] / N_RING0
+        w["ring_stir"] = raw[8] / max(raw[6], 1.0)
+        w["ring_retro"] = raw[9] * CNT_SAMPLE / N_RING0
+        w["ring_polar"] = (float(raw[15]) if len(raw) > 15 else 0.0) * CNT_SAMPLE / N_RING0
+        if w.get("mode") == MODE_POLAR:
+            _polar_sense_update(w)
+        ro = [float(raw[10 + k]) * CNT_SAMPLE / N_RING0 for k in range(4)]
+        po = w.get("ring_retro_out")
+        w["ring_retro_out"] = ro if not po else [(1.0 - DUAL_SCOOP_EMA) * a + DUAL_SCOOP_EMA * b for a, b in zip(po, ro)]
         e0 = energy(w)
         dm_star = raw[1] * CNT_SAMPLE * RING_GRAIN_M
         if dm_star > 0.0:
@@ -2759,9 +7134,15 @@ def step(api, dt):
         for j, nm in enumerate(s["cnt_names"][:4]):
             dmj = raw[2 + j] * CNT_SAMPLE * RING_GRAIN_M
             if dmj > 0.0 and nm in w["ids"]:
-                _pp(w, nm).m += dmj
+                pj = _pp(w, nm)
+                m0j = pj.m
+                pj.m += dmj
+                if nm != "star" and not nm.startswith(("ship", "nuke")):
+                    w["heat"][nm] = w["heat"].get(nm, 0.0) + dmj * (m0j / pj.r) / (HEAT_C * pj.m)
+                    pj.r = pj.r * (pj.m / m0j) ** (1.0 / 3.0)
                 dm_all += dmj
         w["ring_in"] += dm_all
+        w["ring_out"] = w.get("ring_out", 0.0) + raw[7] * CNT_SAMPLE * RING_GRAIN_M
         w["E_ext"] += energy(w) - e0
     else:
         s["cnt_t"] += dt
@@ -2775,20 +7156,33 @@ def step(api, dt):
     elif s["grab"].get("plow") is not None:
         P = s["grab"]["plow"]
         hand_u, hand_r = (float(P[0]), float(P[1]), float(P[2]), PLOW_A), PLOW_R
+    elif w["sim"] is not None and PLAYER in w["ids"]:
+        P = _pp(w, PLAYER).xyz
+        hand_u, hand_r = (float(P[0]), float(P[1]), float(P[2]), WAKE_A), WAKE_R
     ro, fw, rt, up = camera()
     cw, ch = s["canvas"]
-    api.run(s["k_clear"], ((cw + 15) // 16, (ch + 15) // 16, 1), images={0: s["acc"]},
-            uniforms={"u_canvas": (cw, ch)})
+    if not HEADLESS:
+        api.run(s["k_clear"], ((cw + 15) // 16, (ch + 15) // 16, 1), images={0: s["acc"]},
+                uniforms={"u_canvas": (cw, ch)})
+        api.run(s["k_clear"], ((cw + 15) // 16, (ch + 15) // 16, 1), images={0: s["acc_hot"]},
+                uniforms={"u_canvas": (cw, ch)})
+        api.run(s["k_clear"], ((cw + 15) // 16, (ch + 15) // 16, 1), images={0: s["acc_tag"]},
+                uniforms={"u_canvas": (cw, ch)})
+        api.run(s["k_clear"], ((cw + 15) // 16, (ch + 15) // 16, 1), images={0: s["acc_lit"]},
+                uniforms={"u_canvas": (cw, ch)})
+    if EXT["pre_grains"]:
+        EXT["pre_grains"](api, s, w)
     NG = GW * GH
-    for (ex, ev, ed, eR, en, ecos, escale) in w["emit"]:
+    for (ex, ev, ed, eR, en, ecos, escale, *etag) in w["emit"]:
         n = int(float(en) * GRAIN_MASS / RING_GRAIN_M)
         if n <= 0:
             continue
-        dead = max(1.0 - float(w.get("ring_frac", 1.0)), 0.01)
+        dead = max(1.0 - float(w.get("ring_alive", GW * GH)) / (GW * GH), 0.01)
         scan = min(int(n / dead * 1.3) + 4096, NG)
         api.run(s["k_spawnr"], ((scan + 255) // 256, 1, 1), images={0: s["gpos"], 1: s["gvel"], 3: s["cnt"]},
                 uniforms={"u_ec": tuple(map(float, ex)), "u_ev": tuple(map(float, ev)), "u_ed": tuple(map(float, ed)),
                           "u_eR": float(eR), "u_es": float(escale), "u_ecos": float(ecos), "u_en": n,
+                          **({"u_etag": int(etag[0]) if etag else 0} if ORIGIN_TAGS else {}),
                           "u_escan": scan, "u_eoff": int(s["g_off"]), "u_epw": GW, "u_eseed": int(s["e_seed"])})
         got = int(np.frombuffer(s["cnt"].read(), dtype=np.uint32)[14])
         s["cnt"].write(np.zeros(1, dtype=np.uint32).tobytes(), viewport=(14, 0, 1, 1))
@@ -2802,13 +7196,30 @@ def step(api, dt):
                   file=sys.stderr)
     w["emit"].clear()
     flare = w.get("flare")
+    rad_now = 0
+    if PACK_C > 0.0 and s.get("rad") is not None:
+        if s["rad_pending"]:
+            pack_update(s, w)
+            s["rad_pending"] = False
+        else:
+            rad_now, s["rad_pending"] = 1, True
     if flare is not None and w["sim"] is not None:
         flare_age = max(0.0, min(1.0, (w["sim"].t - flare["t0"]) / FLARE_SIM))
         flare_amp = float(flare["amp"] * max(0.0, 1.0 - flare_age) ** 0.7)
         flare_dir = tuple(map(float, flare["dir"]))
     else:
         flare_age, flare_amp, flare_dir = 0.0, 0.0, (0.0, 0.0, 1.0)
-    gu = {"u_h": float(h), "u_star": (float(st[0]), float(st[1]), float(st[2]), float(star_m)),
+    h_frame = h * nsub
+    st0 = start.get(B[0][0], st) if B else st
+    m0s = np.zeros((4, 3), dtype="f4")
+    for j, b in enumerate(B[1:5]):
+        m0s[j] = start.get(b[0], b[1])
+    szs = (1.0, 0.0, 1.0, 2) if os.path.exists(SIZES_OFF_FILE) else size_params()
+    gu = {"u_h": float(h_frame), "u_frameSub": int(nsub),
+          "u_sizeMax": float(szs[0]), "u_sizeBig": float(szs[1]), "u_sizeNorm": float(szs[2]), "u_sizeDot": int(szs[3]),
+          "u_star0": (float(st0[0]), float(st0[1]), float(st0[2]), 0.0),
+          **{f"u_m{j}0": (float(m0s[j, 0]), float(m0s[j, 1]), float(m0s[j, 2]), 0.0) for j in range(4)},
+          "u_star": (float(st[0]), float(st[1]), float(st[2]), float(star_m)),
           "u_starR": float(star_r),
           "u_m0": tuple(map(float, mo[0])), "u_m1": tuple(map(float, mo[1])),
           "u_m2": tuple(map(float, mo[2])), "u_m3": tuple(map(float, mo[3])),
@@ -2818,10 +7229,42 @@ def step(api, dt):
           "u_gw": GW, "u_splatK": float(SPLAT_K_RING), "u_starLum": float(STAR_LUM),
           "u_flare": flare_amp, "u_flareDir": flare_dir, "u_flareAge": flare_age,
           "u_prK": float(PR_K), "u_countLive": int(count_now), "u_cbase": 0, "u_gridOn": int(grid_now),
-          "u_hand": hand_u, "u_handR": float(hand_r),
+          "u_noDraw": int(HEADLESS), "u_rSub": float(R_SUB0 * math.sqrt(max(STAR_LUM, 0.0))),
+          "u_rGlow": float(R_GLOW_K * R_SUB0 * math.sqrt(max(STAR_LUM, 0.0))), "u_band": tuple(map(float, RING_BAND)),
+          "u_hand": hand_u, "u_handR": float(hand_r), "u_visc": float(1.0 / RING_VISC_TAU) if RING_VISC_TAU > 0.0 else 0.0,
           "u_starV": tuple(map(float, w["sim"].particles[0].vxyz)) if w["sim"] is not None else (0.0, 0.0, 0.0)}
-    api.run(s["k_grain"], (GW // 16, GH // 16, 1), images={0: s["gpos"], 1: s["gvel"], 2: s["acc"], 3: s["cnt"], 4: s["grid"]},
-            uniforms=gu)
+    s["cat_seed"] = (s.get("cat_seed", 0) + 7) % 1000003
+    gu.update({"u_catP": float(CATCH_P), "u_catVz": float(CATCH_VZ), "u_catSeed": int(s["cat_seed"])})
+    gu["u_starMode"] = int(w.get("star_mode", 0))
+    gb = w.pop("grain_blast", None) if w is not None else None
+    gu.update({"u_blast": (float(gb[0][0]), float(gb[0][1]), float(gb[0][2]), float(gb[1] / max(h_frame, 1e-6)))
+               if gb else (0.0, 0.0, 0.0, 0.0), "u_blastR": float(gb[2]) if gb else 0.1})
+    g_imgs = {0: s["gpos"], 1: s["gvel"], 2: s["acc"], 3: s["cnt"], 4: s["grid"], 5: s["acc_hot"], 6: s["catd"], 7: s["acc_tag"],
+              10: s["acc_lit"]}
+    loud_on = w is not None and int(w.get("star_mode", 0)) == 7 and w.get("sim") is not None
+    gu["u_loudOn"] = int(loud_on)
+    for i_, sn_ in enumerate(SHIPS + (PLAYER,)):
+        src_, hd_, on_ = (0.0, 0.0, 0.0), (0.0, 0.0, 0.0), 0.0
+        if loud_on:
+            sh_ = w["ships"].get(sn_) or {}
+            if sn_ == PLAYER and CAM_MODE in ("cockpit", "pilot"):
+                src_, hd_, on_ = tuple(map(float, ro)), tuple(map(float, fw)), 1.0
+            elif sn_ in w["ids"]:
+                h_ = _PLAYER["fw"] if sn_ == PLAYER else sh_.get("lhd")
+                if h_ is not None:
+                    src_, hd_, on_ = tuple(map(float, _pp(w, sn_).xyz)), tuple(float(v) for v in h_), 1.0
+        gu[f"u_lc{i_}"] = src_ + (on_,)
+        gu[f"u_lh{i_}"] = hd_ + (0.0,)
+    gu.update({"u_radOn": int(rad_now), "u_packOn": int(PACK_C > 0.0 and s.get("rad_d") is not None)})
+    if s.get("rad") is not None:
+        g_imgs.update({8: s["rad"], 9: s["pack"]})
+    if EXT["grain_images"]:
+        g_imgs = EXT["grain_images"](s, g_imgs)
+    if EXT["grain_uniforms"]:
+        gu = EXT["grain_uniforms"](s, w, gu)
+    api.run(s["k_grain"], (GW // 16, GH // 16, 1), images=g_imgs, uniforms=gu)
+    if EXT["post_grains"]:
+        EXT["post_grains"](api, s, w, h_frame, gu)
     api.render_uniform("u_ro", tuple(map(float, ro)))
     api.render_uniform("u_fw", tuple(map(float, fw)))
     api.render_uniform("u_rt", tuple(map(float, rt)))
@@ -2834,12 +7277,15 @@ def step(api, dt):
     api.render_uniform("u_splatK", float(SPLAT_K))
     api.render_uniform("u_starLum", float(STAR_LUM))
     api.render_uniform("u_starMode", int(w.get("star_mode", 0)))
+    gravskin.render_uniforms(api, B)
+    if EXT["render"]:
+        EXT["render"](api, s, w)
     api.render_uniform("u_flare", float(flare_amp))
     api.render_uniform("u_flareDir", flare_dir)
     api.render_uniform("u_flareAge", float(flare_age))
-    for i, sn in enumerate(SHIPS):
-        sh = w["ships"][sn]
-        alive = w["sim"] is not None and sn in w["ids"]
+    for i, sn in enumerate(SHIPS + (PLAYER,)):
+        sh = w["ships"].get(sn) or dict(a=np.zeros(3), beam=None)
+        alive = w["sim"] is not None and sn in w["ids"] and not (sn == PLAYER and CAM_MODE in ("cockpit", "pilot"))
         sp = np.array(_pp(w, sn).xyz) if alive else np.zeros(3)
         api.render_uniform(f"u_sp{i}", (float(sp[0]), float(sp[1]), float(sp[2]), 1.0 if alive else 0.0))
         fa = sh["a"] / A_SHIP if alive else np.zeros(3)
@@ -2856,9 +7302,43 @@ def step(api, dt):
             hd = hd / max(float(np.linalg.norm(hd)), 1e-9)
         sh["hd"] = hd
         api.render_uniform(f"u_shv{i}", (float(hd[0]), float(hd[1]), float(hd[2]), 0.0))
+        lh = sh.get("lhd")
+        if lh is None or not alive:
+            lh = hd
+        else:
+            k2 = 1.0 - math.exp(-dt / LOUD_HEAD_TAU)
+            lh = lh * (1.0 - k2) + hd * k2
+            lh = lh / max(float(np.linalg.norm(lh)), 1e-9)
+        sh["lhd"] = lh
+        api.render_uniform(f"u_lhd{i}", (float(lh[0]), float(lh[1]), float(lh[2]), 0.0))
+        if sn == PLAYER:
+            hd = _PLAYER["fw"] if alive else hd
+            api.render_uniform(f"u_shv{i}", (float(hd[0]), float(hd[1]), float(hd[2]), 0.0))
         bm = sh["beam"] if (alive and sh["beam"] is not None) else None
         api.render_uniform(f"u_bm{i}", (0.0, 0.0, 0.0, 0.0) if bm is None else
                            (float(bm[0]), float(bm[1]), float(bm[2]), 1.0))
+    pb = _PLAYER["beam"] if (w["sim"] is not None and PLAYER in w["ids"] and w["ships"].get(PLAYER, {}).get("laser")) else None
+    api.render_uniform("u_cockpit", 1.0 if CAM_MODE in ("cockpit", "pilot") else 0.0)
+    if w["sim"] is not None and PLAYER in w["ids"]:
+        pv = np.array(_pp(w, PLAYER).vxyz) - np.array(w["sim"].particles[0].vxyz)
+        api.render_uniform("u_pvel", (float(pv[0]), float(pv[1]), float(pv[2]), float(np.linalg.norm(pv)) * HUD_KMS))
+    api.render_uniform("u_pmode", (float(PLAYER_MODES.index(_PLAYER["mode"])), 1.0 if _PLAYER["cant_hold"] else 0.0,
+                                   1.0 if _PLAYER["burning"] else 0.0, 0.0))
+    lk = _FLY["lock"] if CAM_MODE == "cockpit" and _FLY["on"] else None
+    if lk is not None and w["sim"] is not None and lk in w["ids"]:
+        q = _pp(w, lk)
+        api.render_uniform("u_plock", (float(q.x), float(q.y), float(q.z), 2.0 if _FLY["form"] else 1.0))
+        api.render_uniform("u_plockR", float(q.r))
+    else:
+        api.render_uniform("u_plock", (0.0, 0.0, 0.0, 0.0))
+        api.render_uniform("u_plockR", 0.0)
+    api.render_uniform("u_pb", (0.0, 0.0, 0.0, 0.0) if pb is None else (float(pb[0]), float(pb[1]), float(pb[2]), 1.0))
+    hud_uniforms(api, w, [b[0] for b in B[1:5]], (cw, ch))
+    if pb is not None:
+        xp = np.array(_pp(w, PLAYER).xyz)
+        for nmw, side in (("u_pwL", -1.0), ("u_pwR", 1.0)):
+            wg = xp + _PLAYER["rt"] * (side * PLAYER_WING[0]) - _PLAYER["up"] * PLAYER_WING[1] + _PLAYER["fw"] * PLAYER_WING[2]
+            api.render_uniform(nmw, (float(wg[0]), float(wg[1]), float(wg[2]), 1.0))
     nk = [nm for nm in w["nukes"] if nm in w["ids"]][:4]
     for j in range(4):
         if j < len(nk):
@@ -2883,7 +7363,7 @@ def step(api, dt):
         if w["sim"] is not None:
             E, L = energy(w), ang_mom(w)
             dE = (E + w["E_heat"] - w["E_self"] - w["E_ext"] + w["E_grain"] - w["E0"]) / abs(w["E0"])
-            mass_now = B[0][3] + sum(b[3] for b in B[1:]) + w["ring_mass"] - w.get("ring_in", 0.0)
+            mass_now = B[0][3] + sum(b[3] for b in B[1:]) + w["ring_mass"] - w.get("ring_in", 0.0) + w.get("mass_out", 0.0)
             dM = (mass_now - w["mass_total0"]) / w["mass_total0"]
             alive = [f"{b[0]} r {math.sqrt(((b[1] - st) ** 2).sum()):.2f} T {b[4]:.2f}" for b in B[1:]]
             if w.get("ring_cells") is not None:
@@ -2900,7 +7380,8 @@ def step(api, dt):
             tm = w["team"]
             fdl = w.get("feed")
             job = (f"herding the star ({w['herd']['shots']} charges)" if w.get("herd") else
-                   f"RING FEED {fdl['phase']}" + (f" ({fdl['imp']} -> {fdl['tgt']})" if fdl.get("imp") else "")
+                   f"RING FEED{' (retro)' if fdl.get('retro') else ''} {fdl['phase']}"
+                   + (f" ({fdl['imp']} -> {fdl['tgt']})" if fdl.get("imp") else "")
                    if fdl else
                    f"on {tm['target']} (size {size_err(w, tm['target']) * 100:.2f} % off)"
                    if tm["target"] in w["ids"] else
@@ -2912,13 +7393,41 @@ def step(api, dt):
             print(f"ringbox: ships {job} | lasers {sum(w['ships'][n]['laser'] for n in SHIPS)} | nukes {w['n_nuke']} "
                   f"({w['n_miss']} missed) | wrecks {w['n_wreck']} | moon mass {masses} | ring mass "
                   f"{w['ring_mass']:.2e} ({int(w['ring_mass'] / GRAIN_MASS)} grains) | refills {w['n_refill']} | "
-                  f"flares {w.get('n_flare', 0)} | RING {w.get('ring_frac', 1.0) * 100:.1f} % "
+                  f"flares {w.get('n_flare', 0)} | RING {w.get('ring_frac', 1.0) * 100:.1f} % (retro "
+                  f"{100.0 * float(w.get('ring_retro', 0.0)) / max(float(w.get('ring_frac', 1.0)), 1e-6):.0f} %) stir {w.get('ring_stir', 0.0) * 100:.1f} % "
                   f"(PR drag; {w.get('ring_in_star', 0.0):.2e} fell into the star; debris placed "
-                  f"{w.get('ring_placed', 0)}, dust {w.get('dust', 0.0):.1e}; farming "
+                  f"{w.get('ring_placed', 0)}, dust {w.get('dust', 0.0):.1e}, out past the walls {w.get('ring_out', 0.0):.1e}; farming "
                   f"{'on' if w.get('farm_on', True) else 'OFF'})", file=sys.stderr)
+            if w.get("mode") in DUAL_KINDS and w.get("rad_prof") is not None:
+                rc_, dd_, ff_ = w["rad_prof"][:3]
+                cells = []
+                for r0_ in np.arange(1.0, 3.21, 0.1):
+                    sel_ = (rc_ >= r0_) & (rc_ < r0_ + 0.1)
+                    if sel_.any():
+                        dr_ = float((dd_[sel_] * ff_[sel_]).mean()); dp_ = float((dd_[sel_] * (1 - ff_[sel_])).mean())
+                        cells.append(f"{r0_:.1f}:{dr_:.2f}/{dp_:.2f}")
+                print("ringbox: PROFILE retro/pro " + " ".join(cells), file=sys.stderr)
             ps = pair_state(w)
             if ps is not None:
                 print(f"ringbox: horseshoe {PAIR[0]}+{PAIR[1]}: C {ps[0]:.3f} "
                       f"(mode {w.get('mode', MODE_NORMAL)}, target {w.get('mode_c_lo', PAIR_C_LO):.2f}-"
                       f"{w.get('mode_c_hi', PAIR_C_HI):.2f}), "
                       f"{math.degrees(ps[1]):.0f} deg apart, da {ps[2]:+.4f}, mean distance {ps[3]:.4f}", file=sys.stderr)
+
+if os.environ.get("RINGBOX_RUST") == "1":
+    import ringbox_rust as _ringbox_rust
+    _ringbox_rust.install(globals())
+
+try:
+    import freegrab as _freegrab
+    importlib.reload(_freegrab)
+    _freegrab.install(globals())
+except ImportError:
+    pass
+
+try:
+    import autopilot as _autopilot
+    importlib.reload(_autopilot)
+    _autopilot.install(globals())
+except ImportError:
+    pass

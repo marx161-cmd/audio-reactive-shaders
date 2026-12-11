@@ -26,13 +26,15 @@ uniform float u_beat_conf;
 #define beatConf u_beat_conf
 uniform float u_beat_bpm;
 #define beatBpm u_beat_bpm
+#define KEEP_STATE
+#define FPS_CAP 40
 
 #ifdef DESKTOP
 #define TUNE_N 18
 uniform float u_tune[TUNE_N];
 #endif
-#define IMAGE_boid  rgba32f 1024x3 swap
-#define IMAGE_ctl   r32f    208x1
+#define IMAGE_boid  rgba32f 4608x3 swap
+#define IMAGE_ctl   r32f    232x1
 #define IMAGE_flk   r32f    64x1
 #define IMAGE_ldr   r32f    768x72
 #define IMAGE_spk   r32f    8192x8
@@ -52,12 +54,12 @@ uniform float u_tune[TUNE_N];
 precision highp float;
 
 #ifndef DESKTOP
-#define N_PER    450
+#define N_PER    2304
 #else
 #define N_PER    2304
 #endif
 #ifndef DESKTOP
-#define N_ALL    900
+#define N_ALL    4608
 #else
 #define N_ALL    4608
 #endif
@@ -545,7 +547,13 @@ bool isFB(int sh) { return sh >= FB_BASE && sh <= FB_BASE + 15 && sh != FB_BASE 
 #define FRENZY_SPREAD  0.35
 
 #define T_COLD  1000.0
+#ifndef DESKTOP
+#define T_SPAN  2600.0
+#define T_CURVE 1.5
+#else
 #define T_SPAN  3000.0
+#define T_CURVE 1.15
+#endif
 vec3 bbColour(float T) {
 	float t = T / 100.0;
 	vec3 c;
@@ -558,7 +566,7 @@ vec3 emberRadiance(uint Ir, uint Hr, float gain) {
 	float I = float(Ir) / FIX;
 	if (I <= 0.0) return vec3(0.0);
 	float heat = clamp(float(Hr) / FIX / I, 0.0, 1.0);
-	float T = T_COLD + T_SPAN * pow(heat, 1.15);
+	float T = T_COLD + T_SPAN * pow(heat, T_CURVE);
 	float L = clamp(pow(T / 2800.0, 2.2), 0.05, 4.0);
 	return bbColour(T) * L * I * gain;
 }
@@ -571,6 +579,7 @@ uniform vec2 touch;
 uniform int pointerCount;
 uniform vec3 pointers[10];
 uniform bool screenLocked;
+uniform float knockCount;
 uniform float micAmplitude;
 uniform vec3 gyroscope;
 uniform vec3 gravity;
@@ -759,6 +768,35 @@ vec3 glassPt(vec2 px) { vec2 uvc = (2.0 * px - resolution) / max(resolution.y, 1
 #define C_TUMR    199
 #define C_BRPH    200
 #define C_HELD    201
+#define C_TLAND   208
+#define C_TRHY    209
+#define C_TRATE   210
+#define C_TBIAS   211
+#define C_RFDEN   216
+#define C_RFSW    217
+#define C_RFTRI   218
+#define C_RFSYN   219
+#define C_GSW     220
+#define C_GTRI    221
+#define C_GSYN    222
+#define C_KNSEEN  223
+#define C_SYNPH   224
+#define C_SYNK    225
+#define C_PHPREV  226
+#define RF_WIN_BEATS  3.0
+#define RF_REST_BEATS 8.0
+#define RF_HOLD_BEATS 4.0
+#define RF_GRID       0.07
+#define RF_ALPHA      0.3
+#define RF_IN_BEATS   2.0
+#define RF_OUT_BEATS  16.0
+#define GAIT_TRI      0.45
+#define SYNC_ACCENT   0.30
+#define TAP_ACCENT   0.35
+#define TAP_RHY_S    1.0
+#define TB_IN_BEATS  2.0
+#define TB_OUT_BEATS 16.0
+#define TB_MODES     2.0
 #define C_SLWP    202
 #define C_BCH     197
 #define C_EYE_LT  146

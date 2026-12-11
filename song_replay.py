@@ -22,6 +22,10 @@ import music_state
 import song_features
 
 FLAG = os.path.expanduser("~/.cache/shader-backdrop/replay_song")
+AUTO_FLAG = os.path.expanduser("~/.cache/shader-backdrop/replay_auto")     # 2026-11-26 auto takeover
+OFF_FLAG = os.path.expanduser("~/.cache/shader-backdrop/replay_off")       # 2026-11-26 auto kill switch
+AUTO_ON = os.path.expanduser("~/.cache/shader-backdrop/replay_auto_on")    # marker: auto is engaged right now
+FEATURES_V2_DIR = os.path.expanduser("~/.local/share/shader-backdrop/features_v2")
 PULSE_RATE = 5.0      # hit decay per beat (synth_clock's value: 1/e after 0.2 beat)
 # loudness -> the plugin's rms scale ((dB + 60) / 60). Calibrated 2026-10-20: live music at the usual playback
 # level read rms median 0.53; a typical master sits near -10 LUFS short-term, so rms = (LUFS + 42) / 60.
@@ -37,27 +41,84 @@ class Replay:
         self._checked = -1.0
         self._active = False
         self._mt = None
+        # 2026-11-26 AUTO: when the tap is not our music (a podcast over the music, speech confusing the
+        # matcher), the block's song score swings. Watch it and take over with the silent cache.
+        self._auto = False
+        self._auto_t = -9.0
+        self._auto_s = []               # recent music scores (0.5 s apart, ~16 s window)
+        self._rd = None
+
+    def _auto_wanted(self, now):
+        """True when the live match has been unreliable for long enough; False once it is solid again."""
+        if now - self._auto_t < 0.5:
+            return self._auto
+        self._auto_t = now
+        try:
+            if self._rd is None:
+                import shared_analysis
+                self._rd = shared_analysis.AnalysisReader()
+            blk = self._rd.read()
+            info = self._rd.info(blk)
+            u = self._rd.uniforms(blk)
+            score = float(info.get("music_score", 0.0))
+            rms = float(u.get("u_rms", 0.0))
+        except Exception:
+            return self._auto
+        if rms < 0.02:                  # nothing playing: leave it alone
+            return self._auto
+        self._auto_s.append(score)
+        if len(self._auto_s) > 32:
+            del self._auto_s[0]
+        if len(self._auto_s) < 10:      # ~5 s of evidence
+            return self._auto
+        good = sum(1 for s in self._auto_s if s > 0.85) / len(self._auto_s)
+        was = self._auto
+        if good < 0.35:
+            self._auto = True
+        elif good > 0.80:
+            self._auto = False
+        if self._auto != was:                       # marker for `backdrop-replay status`
+            try:
+                if self._auto:
+                    open(AUTO_ON, "w").close()
+                elif os.path.exists(AUTO_ON):
+                    os.remove(AUTO_ON)
+            except OSError:
+                pass
+        return self._auto
 
     def active(self, now):
         """Cheap flag check (4x a second). Loads / switches the song when the flag changes."""
         if now - self._checked < 0.25:
             return self._active
         self._checked = now
-        try:
-            mt = os.path.getmtime(FLAG)
-        except OSError:
+        if os.path.exists(OFF_FLAG):    # manual kill switch always wins
             self._active = False
             self.path = None
             return False
+        try:
+            mt = os.path.getmtime(FLAG)
+            manual = True
+        except OSError:
+            mt, manual = None, False
+        if not manual:
+            if not (os.path.exists(AUTO_FLAG) and self._auto_wanted(now)):
+                self._active = False
+                self.path = None
+                return False
+            mt = 0.0                    # auto mode: a stable pseudo-mtime (switch songs on song end only)
         # off -> on, the song ended, or the flag was touched again (backdrop-replay next): the next random song
-        if self.path is None or now - self.t0 >= self.song.duration or mt != self._mt:
+        if self.path is None or now - self.t0 >= self.song.duration or (manual and mt != self._mt):
             self._mt = mt
             return self._next(now)
         self._active = True
         return True
 
     def _next(self, now):
-        files = glob.glob(os.path.join(song_features.FEATURES_DIR, "*.npz"))
+        # 2026-11-19 (SONG_INPUT_SPEC.md D2): shuffle the v2 packs (features_v2) -- the same files the song layer opens
+        # for song_* shaders, so replay drives u_ms_*/beats and song_* from ONE pack. The v1 folder only if v2 is empty.
+        files = (glob.glob(os.path.join(FEATURES_V2_DIR, "*.npz"))
+                 or glob.glob(os.path.join(song_features.FEATURES_DIR, "*.npz")))
         for _ in range(10):                 # skip unreadable / old analyses
             path = random.choice(files) if files else None
             if path is None:

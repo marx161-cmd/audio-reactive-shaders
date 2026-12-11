@@ -196,7 +196,7 @@ class MusicState:
         db = None
         try:
             db = song_features.connect()
-            path = song_features.lookup(db, key)
+            path = song_features.lookup(db, key, song_features.playing_track(self.np, key))
             song = song_features.Song(path) if path else None
         except Exception as e:
             print(f"music_state: no analysis for {key}: {e}", flush=True)
@@ -530,6 +530,22 @@ class MusicState:
             }
         out["u_beat_count"] = pbc
         out["u_beat_phase"] = pbc % 1.0
+        return out
+
+    def cached_overlay(self, t, beat_count, live_changes=0.0, on_new_track=None):
+        """Rust audio path (SHADER_AUDIO_RUST=1): only this module's SONG-CACHE branch. The live u_ms_* set, the gate
+        and the published beat count come from the Rust block; this adds the playing song's analysis on top when
+        there is one. live_changes = the block's own u_ms_change, added so the counter never runs backwards when the
+        source switches. -> None (keep the block's values) or the cached u_ms_* dict."""
+        key0 = self.key
+        track, pos = self._track()
+        if self.key != key0 and on_new_track is not None:
+            on_new_track()
+        song = self.song
+        if song is None or pos is None or not (0.0 <= pos <= song.duration):
+            return None
+        out = self._cached(song, pos, t, beat_count)
+        out["u_ms_change"] += float(live_changes)
         return out
 
     def _cached(self, song, pos, t, beat_count):

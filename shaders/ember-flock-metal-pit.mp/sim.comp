@@ -2780,20 +2780,34 @@ uniform float u_dt;
 #define STIR_DENT_K   1.00
 #define STIR_E_TAU    0.8
 #define STIR_E_MAX    2.0
+#define SK_STIR_KICK_TAU  0.20
+#define SK_STIR_SNARE_TAU 0.12
+#define SK_STIR_DROP_TAU  0.45
+#define SK_STIR_PH        0.04
+#define SK_STIR_EN        0.03
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     ivec2 sz = imageSize(stirIn);
     if (p.x >= sz.x || p.y >= sz.y) return;
     float hit = float(imageLoad(hitImg, p).r) / STIR_FIX_W;
     imageStore(hitImg, p, uvec4(0u));
+    float songOk = (song_cached > 0.5 && song_playing > 0.5) ? 1.0 : 0.0;
+    float sHit = 0.0;
+    if (songOk > 0.5) {
+        if (song_kick_known  > 1.5) sHit += 0.8 * clamp(song_kick_strength, 0.0, 1.0) * exp(-max(song_kick_since, 0.0) / SK_STIR_KICK_TAU);
+        if (song_snare_known > 1.5) sHit += 0.35 * clamp(song_snare_strength, 0.0, 1.0) * exp(-max(song_snare_since, 0.0) / SK_STIR_SNARE_TAU);
+        if (song_drop_known  > 1.5) sHit += 1.5 * clamp(song_drop_strength, 0.0, 1.0) * exp(-max(song_drop_since, 0.0) / SK_STIR_DROP_TAU);
+        sHit = min(sHit, 2.0);
+    }
     int y0 = (p.y / STIR_T) * STIR_T, y1 = y0 + STIR_T - 1;
     vec4 c = imageLoad(stirIn, p);
     vec4 l = imageLoad(stirIn, ivec2(max(p.x - 1, 0), p.y)), r = imageLoad(stirIn, ivec2(min(p.x + 1, sz.x - 1), p.y));
     vec4 d = imageLoad(stirIn, ivec2(p.x, max(p.y - 1, y0))), u = imageLoad(stirIn, ivec2(p.x, min(p.y + 1, y1)));
     float k = clamp(STIR_DIFF * u_dt, 0.0, 0.24);
     vec4 lap = l + r + d + u - 4.0 * c;
-    float ph = (c.x + k * lap.x) * exp(-u_dt / STIR_PHASE_TAU) + STIR_PHASE_K * hit;
-    float en = (c.y + k * lap.y) * exp(-u_dt / STIR_E_TAU) + STIR_DENT_K * hit;
+    float pat = 0.55 + 0.45 * sin(9.817477 * float(p.x) / 256.0 + 6.2831853 * float(p.y - y0) / 256.0);
+    float ph = (c.x + k * lap.x) * exp(-u_dt / STIR_PHASE_TAU) + STIR_PHASE_K * hit + SK_STIR_PH * sHit * pat;
+    float en = (c.y + k * lap.y) * exp(-u_dt / STIR_E_TAU) + STIR_DENT_K * hit + SK_STIR_EN * sHit * pat;
     if (!(ph == ph) || !(en == en)) { ph = 0.0; en = 0.0; }
     imageStore(stirOut, p, vec4(ph, min(en, STIR_E_MAX), hit, 1.0));
 }
@@ -3392,6 +3406,12 @@ uniform int u_wsub;
 #define WAVE_SPK_K   0.25
 #define WAVE_SIG     2.2
 #define WAVE_HMAX    0.25
+#define SKW_KICK_TAU  0.16
+#define SKW_SNARE_TAU 0.10
+#define SKW_DROP_TAU  0.40
+#define SKW_NOTE_TAU  0.18
+#define SKW_PUSH      16.0
+#define SKW_SIG       34.0
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     ivec2 sz = imageSize(waveIn);
@@ -3414,6 +3434,24 @@ void main() {
             f += w * (texelFetch(u_stir, q, 0).z + WAVE_SPK_K * float(imageLoad(waveHitImg, q).r) / 1000.0);
         }
         v -= WAVE_PUSH * f / ws;
+        float songOk = (song_cached > 0.5 && song_playing > 0.5) ? 1.0 : 0.0;
+        if (songOk > 0.5) {
+            float sh = 0.0;
+            if (song_kick_known  > 1.5) sh += clamp(song_kick_strength, 0.0, 1.0) * exp(-max(song_kick_since, 0.0) / SKW_KICK_TAU);
+            if (song_snare_known > 1.5) sh += 0.45 * clamp(song_snare_strength, 0.0, 1.0) * exp(-max(song_snare_since, 0.0) / SKW_SNARE_TAU);
+            if (song_drop_known  > 1.5) sh += 2.0 * clamp(song_drop_strength, 0.0, 1.0) * exp(-max(song_drop_since, 0.0) / SKW_DROP_TAU);
+            float sv = song_section_vocals_share, sg = song_section_guitar_share, sp = song_section_piano_share;
+            float ln = 0.0, lk = 0.0;
+            if (sv >= sg && sv >= sp)      { lk = song_vocals_known; ln = clamp(song_vocals_strength, 0.0, 1.0) * exp(-max(song_vocals_since, 0.0) / SKW_NOTE_TAU); }
+            else if (sg >= sp)             { lk = song_guitar_known; ln = clamp(song_guitar_strength, 0.0, 1.0) * exp(-max(song_guitar_since, 0.0) / SKW_NOTE_TAU); }
+            else                           { lk = song_piano_known;  ln = clamp(song_piano_strength, 0.0, 1.0) * exp(-max(song_piano_since, 0.0) / SKW_NOTE_TAU); }
+            if (lk > 1.5 && p.y < WAVE_T) sh += 0.55 * ln;
+            sh = min(sh, 2.5);
+            if (sh > 0.0) {
+                float rx = float(p.x) - 128.0, ry = float(p.y - y0) - 128.0;
+                v -= SKW_PUSH * sh * exp(-(rx * rx + ry * ry) / (2.0 * SKW_SIG * SKW_SIG));
+            }
+        }
     }
     if (u_wsub == 1) imageStore(waveHitImg, p, uvec4(0u));
     h += u_dt * v;
@@ -3469,6 +3507,10 @@ void main() {
     }
     float lifeTired = Lf.w > 0.0 ? clamp(Lf.z / Lf.w, 0.0, 1.0) : 0.0;
     float smokeE = SMOKE_E_ALL + (1.0 - SMOKE_E_ALL) * lifeTired * lifeTired;
+    if (song_cached > 0.5 && song_playing > 0.5) {
+        float puff = (song_drop_known > 1.5) ? clamp(song_drop_strength, 0.0, 1.0) * exp(-max(song_drop_since, 0.0) / 1.2) : 0.0;
+        smokeE *= 1.0 + 0.9 * clamp(song_mix_density, 0.0, 1.0) + 1.2 * puff;
+    }
     {
         vec3 g = (nP / (2.0 * AIR_H) + 0.5) * float(STIR_N_F) - 0.5;
         ivec3 g0 = ivec3(floor(g));

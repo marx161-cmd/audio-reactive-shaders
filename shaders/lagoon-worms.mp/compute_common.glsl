@@ -402,3 +402,19 @@ float reflGain(vec3 pm, mat3 R) {
     vec3 d = normalize(pm - camPosW(R));
     return mix(REFL_MIN, REFL_MAX, pow(1.0 - abs(d.y), 5.0));
 }
+
+uniform float song_cached, song_playing;
+uniform float song_kick_in, song_kick_since, song_kick_strength, song_kick_known;
+uniform float song_snare_since, song_snare_strength, song_snare_known;
+uniform float song_hat_since, song_hat_strength, song_hat_known;
+uniform float song_drop_in, song_drop_strength, song_drop_next_strength, song_drop_kind, song_drop_known;
+uniform float song_section_impact, song_section_tension, song_section_known;
+uniform float song_section_vocals_share, song_section_guitar_share, song_section_piano_share;
+uniform float song_vocals_in, song_vocals_since, song_vocals_strength, song_vocals_pitch, song_vocals_level;
+uniform float song_guitar_in, song_guitar_since, song_guitar_strength, song_guitar_pitch, song_guitar_level;
+uniform float song_piano_in, song_piano_since, song_piano_strength, song_piano_pitch, song_piano_level;
+uniform float song_stembands_known;
+uniform float song_vocals_present, song_vocals_attack, song_vocals_height, song_vocals_phrase_in, song_vocals_phrase_next_strength;
+uniform float song_guitar_present, song_guitar_attack, song_guitar_height, song_guitar_phrase_in, song_guitar_phrase_next_strength;
+uniform float song_piano_present,  song_piano_attack,  song_piano_height,  song_piano_phrase_in,  song_piano_phrase_next_strength;
+uniform float song_mix_energy, song_mix_density, song_mix_pulse;

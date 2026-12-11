@@ -26,13 +26,15 @@ uniform float u_beat_conf;
 #define beatConf u_beat_conf
 uniform float u_beat_bpm;
 #define beatBpm u_beat_bpm
+#define KEEP_STATE
+#define FPS_CAP 40
 
 #ifdef DESKTOP
 #define TUNE_N 18
 uniform float u_tune[TUNE_N];
 #endif
-#define IMAGE_boid  rgba32f 1024x3 swap
-#define IMAGE_ctl   r32f    208x1
+#define IMAGE_boid  rgba32f 4608x3 swap
+#define IMAGE_ctl   r32f    232x1
 #define IMAGE_flk   r32f    64x1
 #define IMAGE_ldr   r32f    768x72
 #define IMAGE_spk   r32f    8192x8
@@ -52,12 +54,12 @@ uniform float u_tune[TUNE_N];
 precision highp float;
 
 #ifndef DESKTOP
-#define N_PER    450
+#define N_PER    2304
 #else
 #define N_PER    2304
 #endif
 #ifndef DESKTOP
-#define N_ALL    900
+#define N_ALL    4608
 #else
 #define N_ALL    4608
 #endif
@@ -545,7 +547,13 @@ bool isFB(int sh) { return sh >= FB_BASE && sh <= FB_BASE + 15 && sh != FB_BASE 
 #define FRENZY_SPREAD  0.35
 
 #define T_COLD  1000.0
+#ifndef DESKTOP
+#define T_SPAN  2600.0
+#define T_CURVE 1.5
+#else
 #define T_SPAN  3000.0
+#define T_CURVE 1.15
+#endif
 vec3 bbColour(float T) {
 	float t = T / 100.0;
 	vec3 c;
@@ -558,7 +566,7 @@ vec3 emberRadiance(uint Ir, uint Hr, float gain) {
 	float I = float(Ir) / FIX;
 	if (I <= 0.0) return vec3(0.0);
 	float heat = clamp(float(Hr) / FIX / I, 0.0, 1.0);
-	float T = T_COLD + T_SPAN * pow(heat, 1.15);
+	float T = T_COLD + T_SPAN * pow(heat, T_CURVE);
 	float L = clamp(pow(T / 2800.0, 2.2), 0.05, 4.0);
 	return bbColour(T) * L * I * gain;
 }
@@ -571,6 +579,7 @@ uniform vec2 touch;
 uniform int pointerCount;
 uniform vec3 pointers[10];
 uniform bool screenLocked;
+uniform float knockCount;
 uniform float micAmplitude;
 uniform vec3 gyroscope;
 uniform vec3 gravity;
@@ -759,6 +768,35 @@ vec3 glassPt(vec2 px) { vec2 uvc = (2.0 * px - resolution) / max(resolution.y, 1
 #define C_TUMR    199
 #define C_BRPH    200
 #define C_HELD    201
+#define C_TLAND   208
+#define C_TRHY    209
+#define C_TRATE   210
+#define C_TBIAS   211
+#define C_RFDEN   216
+#define C_RFSW    217
+#define C_RFTRI   218
+#define C_RFSYN   219
+#define C_GSW     220
+#define C_GTRI    221
+#define C_GSYN    222
+#define C_KNSEEN  223
+#define C_SYNPH   224
+#define C_SYNK    225
+#define C_PHPREV  226
+#define RF_WIN_BEATS  3.0
+#define RF_REST_BEATS 8.0
+#define RF_HOLD_BEATS 4.0
+#define RF_GRID       0.07
+#define RF_ALPHA      0.3
+#define RF_IN_BEATS   2.0
+#define RF_OUT_BEATS  16.0
+#define GAIT_TRI      0.45
+#define SYNC_ACCENT   0.30
+#define TAP_ACCENT   0.35
+#define TAP_RHY_S    1.0
+#define TB_IN_BEATS  2.0
+#define TB_OUT_BEATS 16.0
+#define TB_MODES     2.0
 #define C_SLWP    202
 #define C_BCH     197
 #define C_EYE_LT  146
@@ -1358,18 +1396,62 @@ float pickMode(vec4 A, vec4 B) {
 }
 uniform float u_sub, u_bass, u_lowmid, u_mid, u_highmid, u_presence, u_brilliance, u_rms;
 float dLev(int k) { return k == 0 ? u_sub : k == 1 ? u_bass : k == 2 ? u_lowmid : k == 3 ? u_mid : k == 4 ? u_highmid : k == 5 ? u_presence : k == 6 ? u_brilliance : u_rms; }
+uniform float song_cached, song_playing;
+uniform float song_kick_in, song_kick_since, song_kick_strength, song_kick_known;
+uniform float song_snare_since, song_snare_strength, song_snare_known;
+uniform float song_hat_since, song_hat_strength, song_hat_known;
+uniform float song_drop_in, song_drop_next_strength, song_drop_kind, song_drop_known;
+uniform float song_section_impact;
+uniform float song_mix_density, song_mix_level_slow;
+uniform float song_section_vocals_share, song_section_guitar_share, song_section_piano_share;
+uniform float song_vocals_since, song_vocals_strength, song_vocals_known;
+uniform float song_guitar_since, song_guitar_strength, song_guitar_known;
+uniform float song_piano_since, song_piano_strength, song_piano_known;
+#define SK_KICK_LEAD  0.12
+#define SK_KICK_TAU   0.20
+#define SK_HAT_TAU    0.18
+#define SK_NOTE_TAU   0.18
+
 #ifdef DESKTOP
 uniform float u_kick;
 uniform float u_held;
 uniform float u_move;
 float dKick() { return u_kick; }
 #endif
+void rhythmTap(float time) {
+	float tb = 60.0 / max(beatBpm > 30.0 ? beatBpm : 120.0, 30.0);
+	float gap = time - C(C_TLAND);
+	bool clk = beatConf > 0.25 && beatBpm > 30.0;
+	float ph = beatPhase;
+	float e16 = abs(ph * 4.0 - floor(ph * 4.0 + 0.5)) * 0.25, e3 = abs(ph * 3.0 - floor(ph * 3.0 + 0.5)) / 3.0;
+	bool grid = !clk || min(e16, e3) < RF_GRID;
+	if (gap > RF_REST_BEATS * tb) { W(C_RFDEN, 1.0); W(C_RFSW, 0.5); W(C_RFTRI, 0.0); W(C_RFSYN, 0.0); }
+	else W(C_RFDEN, C(C_RFDEN) + 1.0 / RF_WIN_BEATS);
+	if (clk) {
+		float offB = min(ph, 1.0 - ph);
+		bool andSpot = ph > 0.42 && ph < 0.72;
+		if (offB > 0.10) {
+			if (andSpot) W(C_RFSW, mix(C(C_RFSW), ph, RF_ALPHA));
+			float tri = (ph > 0.27 && ph < 0.40 && e3 < e16) ? 1.0 : ((e16 < e3 - 0.01) ? 0.0 : -1.0);
+			if (tri >= 0.0) W(C_RFTRI, mix(C(C_RFTRI), tri, RF_ALPHA));
+			W(C_RFSYN, mix(C(C_RFSYN), andSpot ? 0.4 : 1.0, RF_ALPHA));
+			if (!andSpot || C(C_RFSYN) < 0.5) W(C_SYNPH, mix(C(C_SYNPH), ph, RF_ALPHA));
+		} else W(C_RFSYN, mix(C(C_RFSYN), 0.0, RF_ALPHA));
+	}
+	W(C_TLAND, time);
+}
 float isDouble(vec4 A, vec4 B) { return (A.x >= SPLIT_E && B.w >= SPLIT_I) ? 1.0 : 0.0; }
 void main() {
 	bool first = C(C_INIT) < 0.5;
-	if (first) { W(C_INIT, 1.0); W(C_ODIR, 1.0); W(C_ODIRT, 1.0); W(C_WP_START, -1e4); W(C_WP_LAST, -1e4); W(C_EYE_LAST, -1e4); W(C_BT_REFR, 0.0); W(C_SALT, fract(time * 0.1373 + 0.29)); W(C_FIGH1, -1.0); W(C_FIGH2, -1.0); }
+	if (first) { W(C_INIT, 1.0); W(C_ODIR, 1.0); W(C_ODIRT, 1.0); W(C_WP_START, -1e4); W(C_WP_LAST, -1e4); W(C_EYE_LAST, -1e4); W(C_BT_REFR, 0.0); W(C_SALT, fract(time * 0.1373 + 0.29)); W(C_FIGH1, -1.0); W(C_FIGH2, -1.0); W(C_KNSEEN, knockCount); W(C_RFSW, 0.5); W(C_SYNPH, 0.75); }
 	float dt = clamp(time - C(C_TPREV), 0.002, 0.05);
 	W(C_TPREV, time); W(C_DT, dt);
+	float songOk   = (song_cached > 0.5 && song_playing > 0.5) ? 1.0 : 0.0;
+	float sKickOk  = songOk * (song_kick_known  > 1.5 ? 1.0 : 0.0);
+	float sSnareOk = songOk * (song_snare_known > 1.5 ? 1.0 : 0.0);
+	float sHatOk   = songOk * (song_hat_known   > 1.5 ? 1.0 : 0.0);
+	float sDropOk  = songOk * (song_drop_known  > 1.5 ? 1.0 : 0.0);
+	float sHitWin  = max(0.03, dt * 1.5);
 
 #ifdef DESKTOP
 	float u_sub = dLev(0), u_bass = dLev(1), u_lowmid = dLev(2), u_mid = dLev(3);
@@ -1378,7 +1460,12 @@ void main() {
 	bool clocked = beatConf > 0.25 && beatBpm > 30.0;
 	float offB = min(beatPhase, 1.0 - beatPhase);
 	bool onGrid = !clocked || offB < KICK_GATE;
-	float kick = max(C(C_KICK) * exp(-dt / KICK_TAU), dKick());
+	float kRaw = dKick();
+	bool kFresh = kRaw > C(176) + 0.15 && kRaw > 0.30;
+	W(176, kRaw);
+	float kick = max(C(C_KICK) * exp(-dt / KICK_TAU), min(kRaw, 0.55));
+	if (kFresh && onGrid) kick = max(kick, 0.8 + 0.2 * smoothstep(0.3, 0.8, kRaw));
+	if (sKickOk > 0.5) kick = max(kick, clamp(song_kick_strength, 0.0, 1.0) * exp(-max(song_kick_since, 0.0) / SK_KICK_TAU));
 	W(C_KICK, kick);
 #else
 	float u_sub = dLev(0), u_bass = dLev(1), u_lowmid = dLev(2), u_mid = dLev(3);
@@ -1400,6 +1487,7 @@ void main() {
 	W(C_KICK, kick);
 #endif
 	float u_kick = kick;
+	if (sKickOk > 0.5) u_kick = max(u_kick, 0.35 * clamp(1.0 - song_kick_in / SK_KICK_LEAD, 0.0, 1.0));
 	float jdspRms = u_rms;
 	float micDb = nd(micAmplitude);
 	float mAvg = C(C_MICAVG);
@@ -1429,6 +1517,7 @@ void main() {
 		u_presence = mix(u_presence, hiC, cacheDrive);
 		u_brilliance = mix(u_brilliance, hiC, cacheDrive);
 	}
+	if (songOk > 0.5) u_rms = mix(u_rms, clamp(song_mix_level_slow, 0.0, 1.0), 0.6);
 	float bcPrev = C(C_BCPREV);
 	if (first || !(bcPrev == bcPrev) || abs(beatCount - bcPrev) > 8.0) bcPrev = beatCount;
 	float dBReal = 0.0;
@@ -1440,6 +1529,11 @@ void main() {
 	float bc = mod(C(C_BC) + dBeats, 65536.0);
 	W(C_BC, bc);
 	if (beatSource == 3 && clocked) u_kick = max(u_kick, exp(-beatPhase * 60.0 / max(beatBpm, 30.0) / KICK_TAU));
+	if (knockCount != C(C_KNSEEN)) { W(C_KNSEEN, knockCount); rhythmTap(time); u_kick = max(u_kick, TAP_ACCENT); }
+	{ float p0 = C(C_PHPREV), sp = C(C_SYNPH), sk = C(C_SYNK) * exp(-dt / KICK_TAU);
+	  if (C(C_GSYN) > 0.05 && ((p0 < sp && beatPhase >= sp) || (p0 > beatPhase && (sp > p0 || sp <= beatPhase)))) sk = 1.0;
+	  W(C_SYNK, sk); W(C_PHPREV, beatPhase);
+	  u_kick = max(u_kick, SYNC_ACCENT * C(C_GSYN) * sk); }
 	float kf = 1.0 - exp(-dt / FEAT_TAU);
 	float loud = C(C_LOUD) + (u_rms - C(C_LOUD)) * kf;
 	float lmax = max(max(loud, C(C_LMAX) - dt * 0.01), 0.02);
@@ -1449,7 +1543,9 @@ void main() {
 	W(C_MIDS, C(C_MIDS) + ((u_lowmid + u_mid + u_highmid) / sum - C(C_MIDS)) * kf);
 	W(C_BASS, C(C_BASS) + ((u_sub + u_bass) / sum - C(C_BASS)) * kf);
 	W(C_HI, C(C_HI) + (max(u_presence, u_brilliance) - C(C_HI)) * (1.0 - exp(-dt / HI_TAU)));
+	if (sHatOk > 0.5) W(C_HI, max(C(C_HI), clamp(song_hat_strength, 0.0, 1.0) * exp(-max(song_hat_since, 0.0) / SK_HAT_TAU)));
 	bool kickEdge = u_kick > 0.6 && C(C_KPREV) <= 0.6;
+	if (sKickOk > 0.5 && song_kick_since < sHitWin && song_kick_strength > 0.5) kickEdge = true;
 	W(C_KPREV, u_kick);
 	float groove = C(C_GROOVE) + ((kickEdge ? 1.0 / max(dBeats, 1e-3) : 0.0) - C(C_GROOVE)) * kf;
 	W(C_GROOVE, clamp(groove, 0.0, 4.0));
@@ -1484,6 +1580,7 @@ void main() {
 	if (pc > 0) W(C_TLAST, time);
 	if (pc > 0) {
 		if (C(C_TDOWN) < 0.5) { W(C_TDOWN, 1.0); W(C_TX0, touch.x); W(C_TY0, touch.y); W(C_TXP, touch.x); W(C_TYP, touch.y); W(C_TSWIPE, 0.0); W(C_TT0, time); hold = 0.0; hv = vec2(0.0); pcMax = 0.0; W(C_PENTUSED, 0.0);
+			W(C_TRHY, 0.0);
 			vec3 g = glassPt(touch);
 			W(C_KX, g.x); W(C_KY, g.y); W(C_KZ, g.z); knockW = 1.0;
 		} else {
@@ -1524,7 +1621,7 @@ void main() {
 			if (abs(cr) < 1e-3 * resolution.y * resolution.y) cr = -v.x;
 			W(C_ODIRT, cr > 0.0 ? 1.0 : -1.0);
 			W(C_EVT, bc);
-		} else if (time - C(C_TT0) < TAP_MAX_S) {
+		} else if (time - C(C_TT0) < TAP_MAX_S && C(C_TRHY) < 0.5) {
 			if (length(vec2(C(C_TX0), C(C_TY0)) - 0.5 * resolution) < MID_R_FRAC * resolution.x) W(C_FARREQ, 1.0);
 			else { tapQ = max(tapQ, 2.0); tapNow = true; }
 		}
@@ -1554,7 +1651,12 @@ void main() {
 	if (kickEdge || swipeDash) dash = DASH_BEATS;
 	W(C_DASH, dash);
 	float dashAmt = smoothstep(0.0, DASH_BEATS, dash);
-	float oph = mod(C(C_OPH) + odir * dBeats * 6.2831853 / ORBIT_BEATS * (1.0 + DASH_SPD * dashAmt), 6.2831853);
+	float gait;
+	{ float s = 0.5 + 0.1667 * C(C_GSW);
+	  gait = (beatPhase < s) ? 0.5 / s : 0.5 / (1.0 - s);
+	  gait *= 1.0 + GAIT_TRI * C(C_GTRI) * cos(6.2831853 * 3.0 * beatPhase); }
+	float oph = mod(C(C_OPH) + odir * dBeats * gait * 6.2831853 / ORBIT_BEATS * (1.0 + DASH_SPD * dashAmt)
+	              * (1.0 + (C(C_TBIAS) > 0.0 ? 0.35 : 0.25) * C(C_TBIAS)), 6.2831853);
 	W(C_OPH, oph);
 	float eNow = u_ms_cur_a.x > 0.0 ? u_ms_cur_a.x : L;
 	float hEn = C(C_HEN);
@@ -1618,7 +1720,19 @@ void main() {
 		dblT = mv == 18 ? 1.0 : 0.0;
 	}
 	{
-		float d = target - state;
+		bool tapping = time - C(C_TLAND) < RF_HOLD_BEATS * 60.0 / max(beatBpm > 30.0 ? beatBpm : 120.0, 30.0) + 0.3;
+		{ float den = C(C_RFDEN) * exp(-dBeats / RF_WIN_BEATS); W(C_RFDEN, den);
+		  if (tapping) W(C_TRATE, clamp(log2(max(den, 0.05)), -1.5, 1.5));
+		  float kIn = 1.0 - exp(-dBeats / (tapping ? RF_IN_BEATS : RF_OUT_BEATS));
+		  float swT  = tapping ? clamp((C(C_RFSW) - 0.5) / 0.1667, 0.0, 1.0) : 0.0;
+		  float triT = tapping ? smoothstep(0.3, 0.8, C(C_RFTRI)) : 0.0;
+		  float synT = tapping ? smoothstep(0.25, 0.7, C(C_RFSYN)) : 0.0;
+		  W(C_GSW, C(C_GSW) + (swT - C(C_GSW)) * kIn); W(C_GTRI, C(C_GTRI) + (triT - C(C_GTRI)) * kIn);
+		  W(C_GSYN, C(C_GSYN) + (synT - C(C_GSYN)) * kIn); }
+		float tBias = C(C_TBIAS);
+		tBias += ((tapping ? clamp(C(C_TRATE), -1.0, 1.0) : 0.0) - tBias) * (1.0 - exp(-dBeats / (tapping ? TB_IN_BEATS : TB_OUT_BEATS)));
+		W(C_TBIAS, tBias);
+		float d = (lab ? target : clamp(target + TB_MODES * tBias, 0.0, 3.0)) - state;
 		d -= N_MODES * floor(d / N_MODES + 0.5);
 		if (abs(d) > 0.05) state += sign(d) * min(PUSH_RATE * dBeats, abs(d));
 		else state += (-sin(state * 6.2831853) * WELL_G / 6.2831853) * dBeats;
@@ -1632,10 +1746,13 @@ void main() {
 	int pocketDom = 0;
 	{ float bw = w[0]; for (int i = 1; i < 5; i++) if (w[i] > bw) { bw = w[i]; pocketDom = i; } }
 	float hunterW = clamp(HUNTER_W(w) / wsum, 0.0, 1.0);
-	float pocket = C(C_POCKET) + (POCKET_MAX * u_ms_cur_a.z - C(C_POCKET)) * (1.0 - exp(-dt / POCKET_TAU));
+	float pocket = C(C_POCKET) + (POCKET_MAX * mix(u_ms_cur_a.z, song_mix_density, songOk) - C(C_POCKET)) * (1.0 - exp(-dt / POCKET_TAU));
 	W(C_POCKET, pocket);
 	float hat = C(C_HI);
-	float windup = (u_ms_source > 0.5 && u_ms_drop_in > 0.0) ? 1.0 - smoothstep(0.0, WINDUP_BEATS * 60.0 / max(beatBpm, 30.0), u_ms_drop_in) : 0.0;
+	float dropInS = (sDropOk > 0.5) ? song_drop_in : u_ms_drop_in;
+	float dropStr = (sDropOk > 0.5) ? clamp(song_drop_next_strength, 0.0, 1.0) : 1.0;
+	float windup = ((sDropOk > 0.5 || u_ms_source > 0.5) && dropInS > 0.0)
+		? (1.0 - smoothstep(0.0, WINDUP_BEATS * 60.0 / max(beatBpm, 30.0), dropInS)) * dropStr : 0.0;
 	W(C_SPLITW, w[4]);
 	{
 		float dW = C(C_SPL2W);
@@ -1731,7 +1848,7 @@ void main() {
 		if (heavySec && bar != C(C_FIGBAR)) phrQ = 1.0;
 		bool phrasePeak = phrQ > 0.5;
 		W(C_FIGBAR, bar);
-		bool livePeak = (u_ms_cur_a.x * max(u_ms_cur_b.w, 0.0) + 0.35 * push) > 0.68;
+		bool livePeak = (u_ms_cur_a.x * max(u_ms_cur_b.w, 0.0) + 0.35 * push + 0.30 * max(C(C_TBIAS), 0.0)) > 0.68;
 		bool musicTrig = secPunch || phrasePeak || livePeak;
 		bool gateOpen = !busy && (bc >= figCool || tapQ > 1.5) && C(C_FARFORCE) < 0.5;
 		int labPick = labFig(mv);
@@ -1943,11 +2060,15 @@ void main() {
 	FLK_STORE(flk, 12, vec4(c3, 1.0));
 
 	{
-		float dropIn = u_ms_drop_in, lastDrop = C(C_SCDROP);
-		if (lastDrop > 0.0 && lastDrop < 1.0 && (dropIn < 0.0 || dropIn > lastDrop + 1.0)) scat = 1.0;
+		float dropIn = (sDropOk > 0.5) ? song_drop_in : u_ms_drop_in, lastDrop = C(C_SCDROP);
+		bool dropFired = (lastDrop > 0.0 && lastDrop < 1.0 && (dropIn < 0.0 || dropIn > lastDrop + 1.0));
+		if (dropFired) {
+			scat = (sDropOk > 0.5 && song_drop_kind > 0.5) ? 0.5 : 1.0;
+		}
 		W(C_SCDROP, dropIn);
 		if (u_ms_change != C(C_SCSEEN)) {
-			if (u_ms_cur_b.w > SCATTER_IMPACT || u_ms_sec_b.w > SCATTER_IMPACT) scat = 1.0;
+			bool sImp = songOk > 0.5 && song_section_impact > SCATTER_IMPACT;
+			if (u_ms_cur_b.w > SCATTER_IMPACT || u_ms_sec_b.w > SCATTER_IMPACT || sImp) scat = 1.0;
 			W(C_SCSEEN, u_ms_change);
 		}
 		W(C_SCAT, scat);
@@ -1955,6 +2076,15 @@ void main() {
 		if (kickEdge) {
 			float heavy = u_ms_cur_a.y >= 0.0 ? u_ms_cur_a.y : clamp(2.0 * C(C_BASS), 0.0, 1.0);
 			acc = max(acc, smoothstep(0.6, 1.0, u_kick) * smoothstep(ACCENT_W0, ACCENT_W1, heavy));
+		}
+		if (sSnareOk > 0.5 && song_snare_since < sHitWin) acc = max(acc, clamp(song_snare_strength, 0.0, 1.0));
+		if (songOk > 0.5) {
+			float sv = song_section_vocals_share, sg = song_section_guitar_share, sp = song_section_piano_share;
+			float lk, ls, lst;
+			if (sv >= sg && sv >= sp) { lk = song_vocals_known; ls = song_vocals_since; lst = song_vocals_strength; }
+			else if (sg >= sp)        { lk = song_guitar_known; ls = song_guitar_since; lst = song_guitar_strength; }
+			else                      { lk = song_piano_known;  ls = song_piano_since;  lst = song_piano_strength; }
+			if (lk > 1.5) acc = max(acc, 0.6 * clamp(lst, 0.0, 1.0) * exp(-max(ls, 0.0) / SK_NOTE_TAU));
 		}
 		W(C_ACCENT, acc);
 		float fzT = clocked ? smoothstep(FRENZY_BPM0, FRENZY_BPM1, beatBpm) * smoothstep(FRENZY_E0, FRENZY_E1, u_ms_cur_a.x)

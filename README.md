@@ -64,6 +64,24 @@ and meant for video renders.
 visualizer from its fixed pose with the same torn star: a glowing victim swings
 in every 16 beats and is pulled into a stream and a disk that forms and drains.
 
+**Binary-Hole** (`shaders/binary-hole.mp`): a charged, spinning black hole in
+a star system on Kepler rails, with no precomputed light paths: every pixel
+solves its light path in closed form (`shaders/_lib/kn_geodesic.glsl`, the
+GLSL translation of Gralla & Lupsasca's solution carried over to
+Kerr-Newman; tests and derivation in
+[kn-analytic](https://github.com/marx161-cmd/kn-analytic)). A beat-locked
+auto camera (`director/`) lines up occultations, rows of bodies and lensing
+shots behind the hole on the music. With the shader's remote (or a gamepad's
+D-pad), RIGHT switches to the next colour palette and LEFT turns the auto
+camera off and on.
+
+**Ringhole** (`shaders/ringhole.mp`): the Ringbox below with a Kerr-Newman
+black hole where its star was. Its photon paths are also closed form; each
+pixel reads the live ring of 16 M grains where its path crosses the disk
+plane, with the redshift taken from the grains' own motion. Moons, jets and
+the Gaia sky are lensed. It runs on top of `ringbox.mp`'s simulation, so keep
+both folders.
+
 ### Physics toys
 
 **Ringbox** (`shaders/ringbox.mp`): a star and three moons (REBOUND N-body)
@@ -73,7 +91,17 @@ their slots as a team: lasers push by light pressure, nukes blast material off
 that becomes ring grains, and a moon that has lost most of its mass is
 demolished into grains. The sun is drawn from real observed maps (photosphere
 and 304 Å chromosphere). The ships, modes and camera are played from a phone
-pad (see "Controls").
+pad (see "Controls"). In FREE mode the mouse drags the moons' goal orbits on
+the map (`freegrab.py`). The autopilot ship (`autopilot.py`) needs the Rust
+pilot from the shader-rust crates, which are not published yet; without it
+that ship coasts.
+
+**Binary-Orrery** (`shaders/binary-orrery.mp`): two stars orbit their
+barycentre, each with its own planets, moons and Trojans on honest Kepler
+rails (real eccentricities, irrational period ratios, so it never repeats).
+Meteors are real test particles that bend, slingshot and hit. Analytic ray
+tracing, with eclipses and ring shadows from both suns. No audio: it is a
+calm one.
 
 **Brown-Dwarf** (`shaders/brown-dwarf.mp`): a brown dwarf with a fluid ring
 and chrome moons. A note fires its moon's lightning into the ring (grown live
@@ -97,13 +125,19 @@ above. The walls are black liquid metal that wrinkles where embers hit and
 reflects the flocks, and dense self-shadowed smoke rises toward you. The
 movement (pockets, figures, eye-catchers) is the phone version's choreography;
 its 18 steering knobs ship at the setting a live parameter search picked
-(`tune.py`, off by default). A phone pad can steer it (see "Controls").
+(`tune.py`, off by default). A phone pad can steer it (see "Controls"). With a
+song pack (see "Song packs") the flocks hit on the song's exact drum hits and
+drops instead of the live guess.
 
 **Lagoon-Worms** and **Lagoon-Worms-Pad** (`shaders/lagoon-worms.mp`,
 `shaders/lagoon-worms-pad.mp`): two glowing worms in a compute fluid, mirrored
 through the centre, shedding goo that keeps the colour it was born with. On
-every section change one worm picks a new colour from a mood palette. The pad
-version is steered from a phone pad.
+live audio they dance to the bands and beats. With a song pack (see "Song
+packs") they move on its exact drum hits, drops and sections, and the lead
+instrument's melody line swings their orbit. The colour pair follows how heavy
+the song is (a `// READ` value from a per-song genre embedding; without one,
+the passage's heat stands in). The pad version is the older one, steered from
+a phone pad.
 
 ### Gems
 
@@ -151,6 +185,19 @@ track file ──> video/render_video.py (same band analysis, offline) ───
   higher sample counts (`#define OFFLINE 1`) and the same band analysis on
   the track file, and writes 10-bit HDR10 AV1 (VAAPI).
 
+## Song packs (optional)
+
+A shader can declare `song_*` inputs (drum hits, notes, beats, bars,
+sections, chords, drops, per-instrument bands, and what comes next).
+`song_inputs.py` fills them per frame from a pack: one analysis file per
+song in `~/.local/share/shader-backdrop/features_v2/`. Without a pack every
+`song_*` value says "not known" and the shaders run on live audio as before.
+`SONG_INPUT_SPEC.md` is the full contract (names, layouts, "not known"
+values, timing); `analysis/song_read/SONG_READ.md` covers the `// READ` lines
+a shader uses to read single values from side files. The pipeline that
+builds packs from your music files (stem separation, beat tracking, notes,
+sections) is not in this repo yet.
+
 ## Requirements
 
 - Linux, X11 (the backdrop uses X11 override-redirect windows; Wayland is not supported)
@@ -158,7 +205,8 @@ track file ──> video/render_video.py (same band analysis, offline) ───
 - An OpenGL 3.3 GPU. VRAM: the Kerr shader keeps about 6.6 GB of tables on
   the GPU (plan for 8 GB free; the orrery and tidal-disruption versions about
   7 GB), the Nebulabrot about 9 GB (realistically a 16 GB card), the brown dwarfs
-  about 3.5 GB (the sky), the rest well under 1 GB.
+  about 3.5 GB (the sky). Ringhole loads the same sky (3.2 GB of textures) plus
+  its 16 M grains; Binary-Hole and Binary-Orrery load 1.2 GB of planet maps.
 - Python 3.11+, `playerctl` (optional: per-song beat maps), ffmpeg with
   `av1_vaapi` for the video pipeline
 
@@ -168,7 +216,7 @@ track file ──> video/render_video.py (same band analysis, offline) ───
 git clone https://github.com/marx161-cmd/audio-reactive-shaders ~/audio-reactive-shaders
 cd ~/audio-reactive-shaders
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-python3 download_data.py            # all data, ~17 GB; or pick groups, see --help
+python3 download_data.py            # all data, ~18.5 GB; or pick groups, see --help
 cp config.example.toml config.toml  # optional: audio delay, which monitors
 echo kerr-black-hole-visualizer.mp > active_shader.txt
 .venv/bin/python3 renderer.py
@@ -240,6 +288,9 @@ Everything `download_data.py` fetches can be rebuilt:
 | `textures/illusion_diamond/backdrops/*_glass_data.png` | `stained_glass_prep.py` | the stained-glass image |
 | `textures/kerr_v7/kn/lens_inv.npy`, `lens_inv_count.npy` | `lens_inv_bake.py` (from `paths32.npy`) | the Kerr-Newman bake |
 | `textures/slurp/gasbake_flip.npy` | not rebuildable from this repo: rendered offline with the original Kerr-Newman renderer | |
+| `textures/kerr_v7/kn_disk_table_isco_20.npy` | `kn_disk.py` with the inner edge at the ISCO | disk emission model |
+| `textures/kerr_v7/kn/disk_vol_kn_tex.npy` | `disk_vol_bake_kn.py` | the NPGS disk's density, baked to a volume |
+| `textures/binary_orrery/atlas_*.npy` | `tools/binary_orrery_atlas.py` (needs the source maps in `textures/binary_orrery_maps/`, see credits) | planet maps |
 | `textures/fbm_drop_v6/backdrop_*` | the image, plus depth and normals from [Marigold](https://github.com/prs-eth/Marigold) | the author's image |
 
 The older NASA SVS star map (`textures/starfield/sky64k/`, `skycube_unpack.py` +
@@ -269,6 +320,14 @@ bake for zeroed samples before using it.
 - Sun and Saturn textures (and the ring alpha): [Solar System Scope](https://www.solarsystemscope.com/textures/), CC BY 4.0.
 - Chromosphere: NASA STEREO/EUVI + SDO/AIA 304 Å Carrington map.
 - Moon surface: NASA LRO / LROC.
+- Binary-Orrery / Binary-Hole planet maps: Solar System Scope 8K maps (CC BY 4.0,
+  NASA data), NASA SVS CGI Moon Kit height map, USGS Io and Europa mosaics (public
+  domain), and ten maps the author generated with an image model (prompts in
+  `textures/binary_orrery_maps/PROMPTS.txt` in the dataset). Sky: the NASA SVS
+  Hipparcos/Tycho star map.
+- Closed-form Kerr light paths: S. E. Gralla and A. Lupsasca, *Null geodesics
+  of the Kerr exterior*, Phys. Rev. D 101, 044032 (2020); elliptic integrals by
+  Carlson's method; see [kn-analytic](https://github.com/marx161-cmd/kn-analytic).
 - Liquid-metal walls of the ember pit and the gem sphere's backdrop metal: after mrange's *Liquid Metal*
   (Shadertoy 3t2czh, CC0).
 - Ringbox: [REBOUND](https://github.com/hannorein/rebound) N-body code (GPL-3.0).
@@ -284,6 +343,7 @@ GPL-3.0-or-later. See `LICENSE`.
 ## Related projects
 
 - [easyeffects-shader-bands](https://github.com/marx161-cmd/easyeffects-shader-bands) — patched EasyEffects that produces the 120-band `/dev/shm/shader_bands` feed these shaders read.
+- [kn-analytic](https://github.com/marx161-cmd/kn-analytic) — the closed-form Kerr-Newman light paths used by Binary-Hole and Ringhole, with tests and a free-camera demo.
 
 ## Demo
 

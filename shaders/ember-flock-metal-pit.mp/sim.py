@@ -115,7 +115,7 @@ def _voronoi_table():
 
 PHONE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "phone")
 PHONE_ORDER = ("init", "reduce", "ctrl", "form", "boids")
-P_CTL_N, P_FLK_N, P_LDR = 208, 64, (768, 72)
+P_CTL_N, P_FLK_N, P_LDR = 216, 64, (768, 72)
 P_C_ACCENT = 66
 
 def _tune_setup(s):

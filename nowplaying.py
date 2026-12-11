@@ -42,8 +42,27 @@ ANCHOR_TOL_S = 0.1
 COARSE_EPS = 0.002
 # Long enough to always contain one step.
 EDGE_WINDOW_S = 1.3
+# 2026-11-10: a coarse player that reports Playing at position ~0 and never
+# steps (LibreWolf/YouTube during ads or buffering) made every poll retry the
+# 1.3 s playerctl burst at once -- ~65 spawns/s per daemon, ~1,300 forks/s over
+# the three services, and a sentinel fork alarm every 30 min. Failed anchoring
+# attempts on the same track now back off 2, 4, 8, 16 s .. up to this cap.
+ANCHOR_BACKOFF_MAX_S = 30.0
+# 2026-12-04 TRACK-CHANGE DEBOUNCE (SONG_INPUT_SPEC.md A.7): Firefox/LibreWolf publish a YT Music track change
+# piecewise -- the NEW url (video id) first, the new title / length a poll or two later. The song-name match then
+# saw new key + OLD title and aliased the new video to the previous song's pack (15:16 live: "257ers - Was muss,
+# das muss" -> "Bis es klappt"). A new key now only counts once (key, title, artist, length) have been observed
+# unchanged for STABLE_S; one whose title / artist / length still equal the previous track's (only the url moved)
+# needs URL_ONLY_S. Until then the previous track stays current (no events).
+# The reverse also happens (15:23 live, YT Music album autoplay): the url keeps the PREVIOUS video id for the whole
+# next track while title / length are the new song's. So a yt: key is bound to the (title, artist) it started with;
+# the same url with another title / artist is a stale url and the track is keyed meta:<artist>|<title>|<length>.
+STABLE_S = 1.5
+URL_ONLY_S = 6.0
+BOUND_MAX = 64
 # Players we will trust. Anything else is ignored rather than guessed at.
-ACCEPT = ("firefox", "librewolf", "vlc", "chromium", "chrome")
+# "mpv" = shader-music since 2026-11-13 (only that instance loads the mpv-mpris plugin).
+ACCEPT = ("firefox", "librewolf", "vlc", "mpv", "chromium", "chrome")
 
 _FMT = ("{{playerName}}\t{{status}}\t{{position}}\t{{mpris:length}}"
         "\t{{xesam:url}}\t{{xesam:artist}}\t{{xesam:title}}\t{{xesam:album}}")
@@ -185,6 +204,11 @@ class NowPlaying:
         self._paused_at = None      # monotonic time a Paused player was first seen
         self._paused_pos = None     # frozen song position while paused
         self._events = []           # ('start'|'end'|'seek', key)
+        self._anchor_key = None     # track the failed anchoring attempts belong to
+        self._anchor_fails = 0      # consecutive failed find_song_zero() calls on it
+        self._anchor_next = 0.0     # monotonic time the next attempt is allowed
+        self._cand = None           # (signature, first seen) of a new track not yet stable (debounce)
+        self._bound = {}            # yt: key -> (title, artist) it started with (stale-url check)
         self._stop = threading.Event()
         self._thread = None
 
@@ -223,9 +247,21 @@ class NowPlaying:
             return None
         return query_player(cur["player"])
 
+    def _unstale(self, obs):
+        """A yt: key whose url is still the previous video's (title / artist differ from what it started with)
+        -> the meta: key of what is really playing."""
+        if obs is None or not (obs.get("key") or "").startswith("yt:") or not obs.get("title"):
+            return obs
+        b = self._bound.get(obs["key"])
+        if b is None or b == (obs.get("title"), obs.get("artist")):
+            return obs
+        d = obs.get("duration_s")
+        return dict(obs, key=f"meta:{obs.get('artist') or ''}|{obs['title']}|{int(round(d * 1e6)) if d else ''}")
+
     def _tick(self, obs, now=None):
         now = time.monotonic() if now is None else now
         with self._lock:
+            obs = self._unstale(obs)
             prev = self._state
 
             # A Paused player is not gone. Keep the session alive and freeze the
@@ -243,11 +279,27 @@ class NowPlaying:
 
             # Nothing playing, or the player stopped: the song is over.
             if obs is None or obs["status"] == "Stopped":
+                self._cand = None
                 if prev is not None:
                     self._events.append(("end", prev["key"]))
                 self._state, self._at, self._zero = None, now, None
                 self._paused_at = self._paused_pos = None
                 return
+
+            # A new track: only once its metadata is consistent (TRACK-CHANGE DEBOUNCE above).
+            if prev is None or prev["key"] != obs["key"]:
+                sig = (obs["key"], obs.get("title"), obs.get("artist"), obs.get("duration_s"))
+                if self._cand is None or self._cand[0] != sig:
+                    self._cand = (sig, now)
+                url_only = prev is not None and sig[1:] == (prev.get("title"), prev.get("artist"),
+                                                            prev.get("duration_s"))
+                if now - self._cand[1] < (URL_ONLY_S if url_only else STABLE_S):
+                    return
+                if obs["key"].startswith("yt:") and obs.get("title") and obs["key"] not in self._bound:
+                    if len(self._bound) >= BOUND_MAX:
+                        self._bound.pop(next(iter(self._bound)))
+                    self._bound[obs["key"]] = (obs.get("title"), obs.get("artist"))
+            self._cand = None
 
             # Playing again.
             resumed = self._paused_at is not None
@@ -290,13 +342,24 @@ class NowPlaying:
         thread for up to EDGE_WINDOW_S, never the caller)."""
         if obs is None or obs["status"] != "Playing":
             return
+        raw_key = obs["key"]                          # what playerctl reports (find_song_zero compares it)
         with self._lock:
+            obs = self._unstale(obs)
             if self._zero is not None or self._state is None \
                     or self._state["key"] != obs["key"]:
                 return
-        zero = find_song_zero(obs["player"], obs["key"], stop=self._stop)
-        if zero is None:
+        now = time.monotonic()
+        if obs["key"] != self._anchor_key:            # a new track: try at once
+            self._anchor_key, self._anchor_fails, self._anchor_next = obs["key"], 0, 0.0
+        if now < self._anchor_next:                   # backing off after failures
             return
+        zero = find_song_zero(obs["player"], raw_key, stop=self._stop)
+        if zero is None:
+            self._anchor_fails += 1
+            self._anchor_next = time.monotonic() + min(ANCHOR_BACKOFF_MAX_S,
+                                                       2.0 ** self._anchor_fails)
+            return
+        self._anchor_fails, self._anchor_next = 0, 0.0
         with self._lock:
             if self._state is not None and self._state["key"] == obs["key"]:
                 self._zero = zero
@@ -346,6 +409,7 @@ def _pause_selftest():
 
     np_._tick(obs("Playing", 30.3), base)
     np_._tick(obs("Playing", 31.3), base + 1.0)
+    np_._tick(obs("Playing", 31.8), base + 1.5)          # stable for STABLE_S: the start counts
     ev = np_.drain_events()
     good = ("start", "yt:x") in ev
     ok &= good
@@ -374,8 +438,61 @@ def _pause_selftest():
     ok &= good
     print(f"  {'ok  ' if good else 'FAIL'} stop  -> end {ev}")
 
+    ok &= _track_change_selftest()
     print("nowplaying pause selftest", "PASS" if ok else "FAIL")
     return 0 if ok else 1
+
+
+def _track_change_selftest():
+    """The 2026-12-04 15:16 race, exactly: Firefox publishes the new video id while title + length are still the
+    previous song's, then the real title / length. The new key must only start with ITS OWN metadata."""
+    np_ = NowPlaying()
+    t0 = 5000.0
+
+    def o(key, title, artist, dur, pos):
+        return {"player": "firefox", "status": "Playing", "key": key, "position": pos, "duration_s": dur,
+                "title": title, "artist": artist, "album": None}
+    old = ("yt:wWV__CLtmdg", "Bis es klappt", "Antifuchs, TACKA77", 131.0)
+    for i in range(3):
+        np_._tick(o(*old, 120.0 + i), t0 + i)
+    np_.drain_events()
+    np_._tick(o("yt:kHqecpY5OMw", old[1], old[2], old[3], 0.0), t0 + 3)       # new url, OLD title + length
+    np_._tick(o("yt:kHqecpY5OMw", old[1], old[2], old[3], 1.0), t0 + 4)
+    ev1, cur1 = np_.drain_events(), np_.current()[0]
+    new = ("yt:kHqecpY5OMw", "Was muss, das muss", "257ers", 193.0)
+    np_._tick(o(*new, 2.0), t0 + 5)                                           # the real metadata arrives
+    ev2 = np_.drain_events()
+    np_._tick(o(*new, 3.0), t0 + 6)
+    np_._tick(o(*new, 4.0), t0 + 7)
+    ev3, cur3 = np_.drain_events(), np_.current()[0]
+    good = (ev1 == [] and cur1["key"] == old[0] and ev2 == []
+            and ev3 == [("end", old[0]), ("start", new[0])]
+            and (cur3["key"], cur3["title"], cur3["duration_s"]) == (new[0], new[1], new[3]))
+    print(f"  {'ok  ' if good else 'FAIL'} track change: new url + old title held, start only with its own "
+          f"metadata {ev1} {ev2} {ev3}")
+    # a url-only change that STAYS (same title/artist/length, a different upload) still starts, after URL_ONLY_S
+    np2 = NowPlaying()
+    for i in range(3):
+        np2._tick(o(*old, 10.0 + i), t0 + i)
+    np2.drain_events()
+    for i in range(8):
+        np2._tick(o("yt:otherupload1", old[1], old[2], old[3], float(i)), t0 + 3 + i)
+    ev = np2.drain_events()
+    good2 = ev == [("end", old[0]), ("start", "yt:otherupload1")]
+    print(f"  {'ok  ' if good2 else 'FAIL'} url-only change that persists starts after URL_ONLY_S {ev}")
+    # 15:23 live: album autoplay keeps the OLD url while the next song's title / length play -> a meta: key
+    np3 = NowPlaying()
+    bis = ("yt:kHqecpY5OMw", "Bis es klappt", "Antifuchs & TACKA77", 131.0)
+    for i in range(3):
+        np3._tick(o(*bis, 100.0 + i), t0 + i)
+    np3.drain_events()
+    for i in range(3):
+        np3._tick(o("yt:kHqecpY5OMw", "Ich hasse Menschen", "Antifuchs & TACKA77", 166.0, float(i)), t0 + 3 + i)
+    ev, cur = np3.drain_events(), np3.current()[0]
+    want = "meta:Antifuchs & TACKA77|Ich hasse Menschen|166000000"
+    good3 = ev == [("end", bis[0]), ("start", want)] and cur["key"] == want
+    print(f"  {'ok  ' if good3 else 'FAIL'} stale url (old video id, new title) -> {ev}")
+    return good and good2 and good3
 
 
 def _selftest():

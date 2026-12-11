@@ -1,9 +1,11 @@
 // Lagoon-Worms: image pass.
 //
 // Two glowing worms in a compute fluid, point-mirrored through the centre,
-// shedding goo that takes their colour at birth. Every section change one worm
-// picks a new colour from a mood palette; hard transitions switch both. Stirred
-// goo re-ignites, dying goo becomes afterlife embers.
+// shedding goo that takes their colour. On live audio they dance to the bands
+// and beats. With a song pack (SONG_INPUT_SPEC.md) they follow its exact drum
+// hits, drops and sections, and the lead instrument's melody line swings their
+// orbit (per-instrument band side file). The colour pair follows how heavy the
+// song is (a `// READ` value; without it, the passage heat stands in).
 
 uniform usampler2D u_accR;
 uniform usampler2D u_accG;
@@ -38,7 +40,7 @@ vec3 wormGlow(ivec2 ip) {
     float L = max(x.r, max(x.g, x.b));
     if (L <= 0.0) return vec3(0.0);
     float e = W_GLOW_GAIN * W_TONE_REF * pow(L / W_TONE_REF, W_DIM_LIFT);
-    return 1.0 - exp(-e * (x / L));
+    return (1.0 - exp(-e)) * (x / L);
 }
 
 uniform float u_time;
@@ -77,7 +79,7 @@ vec3 bodyGlow(vec2 uv, float white) {
         vec3  hue = mix(texelFetch(u_worm, ivec2(6 + w, 0), 0).rgb, vec3(1.0), white);
         float bf  = exp(-dot(d, d) * 1.5);
         float bi  = BODY_GAIN * bf * fog;
-        col += mix(hue, vec3(1.0), W_BODY_LIFT) * bi;
+        col += hue * (1.0 + W_BODY_LIFT) * bi;
     }
     return col;
 }
@@ -86,5 +88,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     ivec2 p = ivec2(fragCoord);
     vec2 uv = (2.0 * fragCoord - iResolution.xy) / iResolution.y;
     vec4 sl = texelFetch(u_worm, ivec2(5, 0), 0);
-    fragColor = vec4(waterSheen(fragCoord) + wormGlow(p) + bodyGlow(uv, sl.y), 1.0);
+    vec3 c = waterSheen(fragCoord) + wormGlow(p) + bodyGlow(uv, sl.y);
+    float m = max(c.r, max(c.g, c.b));
+    fragColor = vec4(m > 1.0 ? c / m : c, 1.0);
 }

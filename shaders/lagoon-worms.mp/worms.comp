@@ -316,6 +316,23 @@ uniform vec4 u_ms_cur_a, u_ms_cur_b, u_ms_sec_a, u_ms_sec_b, u_ms_next_a, u_ms_n
 #define HAT_REL      0.30
 #define WINDUP_BEATS 8.0
 #define WINDUP_K     0.6
+#define SK_KICK_TAU  0.20
+#define SNARE_SPIN     0.60
+#define NOTE_SWING     0.35
+#define NOTE_SPD       0.35
+#define NOTE_TAU       0.14
+#define NOTE_SEP       0.28
+#define NOTE_SEP_LEVEL 0.06
+#define STEM_H_FAST_TAU 0.30
+#define STEM_H_MEAN_TAU 6.0
+#define STEM_H_GAIN     5.0
+#define STEM_ATT_TAU    0.07
+#define STEM_PRES_TAU   0.25
+#define STEM_ATT_HYST   0.18
+#define STEM_PULSE_RISE 0.06
+#define STEM_PULSE_SEP  0.14
+#define STEM_BRACE_S    1.0
+#define STEM_BRACE_SEP  0.10
 #define SPONGE_NEAR  0.05
 #define SPONGE_FAR   0.25
 #define SPONGE_BEATS 4.0
@@ -337,6 +354,7 @@ float circDist(float a, float b) { float d = abs(a - b); return min(d, N_MODES -
 #define PLANE_ROT  1.5707963
 #define SQUISH_X   0.45
 #define FIG_ROT    0.0
+float gNoteSep = 0.0;
 vec3 headOffAt(float bc, vec4 w, float wE, float pocket, vec3 sepX, float edge, float blade, float camLock, float laneZ, float loud) {
     float spin = 6.2831853 * bc / ORBIT_BEATS;
     float t = bc * BIN_T;
@@ -345,6 +363,7 @@ vec3 headOffAt(float bc, vec4 w, float wE, float pocket, vec3 sepX, float edge, 
     float sep = mix(SEP_NEAR, farR, wave) + BIN_KICK_SEP * sepX.x;
     sep += SPONGE_PUSH * sepX.y;
     sep *= 1.0 - WINDUP_K * sepX.z;
+    sep += gNoteSep;
     float rose = 1.0 - pocket * (0.5 - 0.5 * cos(spin * 3.0));
     vec3 offA = vec3(cos(spin) * sep, sin(spin * 1.5) * BIN_BOB, sin(spin) * sep);
     vec3 offB = vec3(cos(spin) * sep, sin(spin) * BIN_BOB, sin(2.0 * spin) * 0.5 * sep);
@@ -627,7 +646,7 @@ const vec3 PAL_COL[19] = vec3[19](
     vec3(0.12, 1.00, 0.70),
     vec3(0.30, 0.00, 1.65),
     vec3(0.00, 0.90, 0.90),
-    vec3(1.20, 0.00, 1.00),
+    vec3(1.20, 0.00, 0.25),
     vec3(1.20, 0.60, 0.05),
     vec3(0.10, 0.15, 1.60),
     vec3(1.30, 0.05, 0.15),
@@ -663,6 +682,8 @@ const vec3 PAL_MOOD[19] = vec3[19](
     vec3(0.90, 0.35, 0.90),
     vec3(0.85, 0.15, 0.85),
     vec3(0.25, 0.30, 0.25));
+const ivec2 PHC_PAIR[4] = ivec2[4](ivec2(0, 1), ivec2(0, 16), ivec2(3, 16), ivec2(1, 16));
+#define HC_HEAT_K 0.6
 #define UNI_HOT_A   16
 #define UNI_HOT_B   17
 #define UNI_CALM_A   0
@@ -692,19 +713,42 @@ int pickSingle(vec3 mood, int cur, int partner, float salt) {
     }
     return best;
 }
+uniform float heavy_now, heavy_now_known;
+#define HC_B1 0.12
+#define HC_B2 0.35
+#define HC_B3 0.45
+#define HC_B4 0.72
+#define HC_HYST     0.04
+#define HC_HOLD_S   6.0
+#define HC_MIN_GAP_S 30.0
+#define HC_HARD_BANDS 2
+int hcBandRaw(float h) { return h < HC_B1 ? 0 : (h < HC_B2 ? 1 : (h < HC_B3 ? 2 : 3)); }
+float hcLo(int b) { return b == 0 ? -1.0 : (b == 1 ? HC_B1 : (b == 2 ? HC_B2 : HC_B3)); }
+float hcHi(int b) { return b == 0 ? HC_B1 : (b == 1 ? HC_B2 : (b == 2 ? HC_B3 : 2.0)); }
 float wrapDist(float a, float b) { float d = abs(a - b); return min(d, 1.0 - d); }
 void main() {
     float dt = iTimeDelta;
     float dB = dt / max(u_tbeat, 0.2);
 
+    float songOk   = (song_cached > 0.5 && song_playing > 0.5) ? 1.0 : 0.0;
+    float sKickOk  = songOk * (song_kick_known  > 1.5 ? 1.0 : 0.0);
+    float sSnareOk = songOk * (song_snare_known > 1.5 ? 1.0 : 0.0);
+    float sHatOk   = songOk * (song_hat_known   > 1.5 ? 1.0 : 0.0);
+    float sDropOk  = songOk * (song_drop_known  > 1.5 ? 1.0 : 0.0);
+    float sHitWin  = max(0.04, dt * 1.5);
+
     float sb = imageLoad(stImg, ivec2(2, 0)).r;
     float kickOnset = (u_kick > sb + HAWK_KICK) ? 1.0 : 0.0;
-    sb += (u_kick - sb) * (1.0 - exp(-dt / (u_kick > sb ? F_SEP_ATT : F_SEP_REL)));
+    float sKickEnv = sKickOk > 0.5 ? clamp(song_kick_strength, 0.0, 1.0) * exp(-max(song_kick_since, 0.0) / SK_KICK_TAU) : 0.0;
+    float kickV = max(u_kick, sKickEnv);
+    if (sKickOk > 0.5 && song_kick_since < sHitWin) kickOnset = 1.0;
+    sb += (kickV - sb) * (1.0 - exp(-dt / (kickV > sb ? F_SEP_ATT : F_SEP_REL)));
     imageStore(stImg, ivec2(2, 0), vec4(sb));
     float hawkPrev = imageLoad(stImg, ivec2(15, 0)).r;
     float hawk = kickOnset > 0.5 ? HAWK_TAU : max(0.0, hawkPrev - dt);
     imageStore(stImg, ivec2(15, 0), vec4(hawk));
     float hawkAmt = smoothstep(0.0, HAWK_TAU, hawk);
+    hawkAmt = max(hawkAmt, sKickOk * clamp(1.0 - song_kick_in / HAWK_TAU, 0.0, 1.0));
     if (kickOnset > 0.5) {
         float pc = imageLoad(stImg, ivec2(48, 0)).r;
         for (int w = 0; w < 2; w++) {
@@ -720,9 +764,50 @@ void main() {
     if (u_ms_change != sseen) {
         sseen = u_ms_change;
         imageStore(stImg, ivec2(14, 0), vec4(sseen));
-        if (u_ms_sec_b.w > SCATTER_IMPACT || u_ms_cur_b.w > SCATTER_IMPACT) { pdir = -pdir; scat = SCATTER_BEATS; }
+        float sImp = (songOk > 0.5 && song_section_known > 1.5) ? song_section_impact : 0.0;
+        if (u_ms_sec_b.w > SCATTER_IMPACT || u_ms_cur_b.w > SCATTER_IMPACT || sImp > SCATTER_IMPACT) {
+            pdir = -pdir; scat = SCATTER_BEATS;
+        }
     }
     float spd = 1.0 + SCATTER_SPD * smoothstep(0.0, SCATTER_BEATS, scat) + HAWK_SPD * hawkAmt;
+    float noteSwing = 0.0;
+    float stemOk = songOk * step(1.5, song_stembands_known);
+    float envA = imageLoad(stImg, ivec2(16, 0)).r;
+    float hMean = imageLoad(stImg, ivec2(17, 0)).r;
+    float hFast = imageLoad(stImg, ivec2(18, 0)).r;
+    if (stemOk > 0.5) {
+        float sv = song_section_vocals_share, sg = song_section_guitar_share, sp = song_section_piano_share;
+        int lead = (sv >= sg && sv >= sp) ? 0 : ((sg >= sp) ? 1 : 2);
+        float lPres, lAtt, lH, lIn, lNext, lLev;
+        if (lead == 0)      { lPres = song_vocals_present; lAtt = song_vocals_attack; lH = song_vocals_height; lIn = song_vocals_phrase_in; lNext = song_vocals_phrase_next_strength; lLev = song_vocals_level; }
+        else if (lead == 1) { lPres = song_guitar_present; lAtt = song_guitar_attack; lH = song_guitar_height; lIn = song_guitar_phrase_in; lNext = song_guitar_phrase_next_strength; lLev = song_guitar_level; }
+        else                { lPres = song_piano_present;  lAtt = song_piano_attack;  lH = song_piano_height;  lIn = song_piano_phrase_in;  lNext = song_piano_phrase_next_strength; lLev = song_piano_level; }
+        float presS = imageLoad(stImg, ivec2(20, 0)).r;
+        presS += (lPres - presS) * (1.0 - exp(-dt / STEM_PRES_TAU));
+        imageStore(stImg, ivec2(20, 0), vec4(presS));
+        float leadGate = smoothstep(0.05, 0.30, lLev);
+        float attS = imageLoad(stImg, ivec2(19, 0)).r;
+        attS += (lAtt * leadGate - attS) * (1.0 - exp(-dt / STEM_ATT_TAU));
+        imageStore(stImg, ivec2(19, 0), vec4(attS));
+        envA *= exp(-dt / NOTE_TAU);
+        if (attS > envA + STEM_ATT_HYST) envA = attS;
+        hFast += (lH - hFast) * (1.0 - exp(-dt / STEM_H_FAST_TAU));
+        hMean += (lH - hMean) * (1.0 - exp(-dt / STEM_H_MEAN_TAU));
+        float contour = clamp((hFast - hMean) * STEM_H_GAIN, -1.0, 1.0);
+        noteSwing = NOTE_SWING * contour * leadGate;
+        float envS = imageLoad(stImg, ivec2(21, 0)).r;
+        envS += (envA - envS) * (1.0 - exp(-dt / STEM_PULSE_RISE));
+        imageStore(stImg, ivec2(21, 0), vec4(envS));
+        float brace = (lIn > 0.0 && lIn < STEM_BRACE_S) ? (1.0 - lIn / STEM_BRACE_S) * clamp(lNext, 0.0, 1.0) : 0.0;
+        gNoteSep  = STEM_PULSE_SEP * envS + NOTE_SEP_LEVEL * leadGate - STEM_BRACE_SEP * brace;
+        spd *= 1.0 + NOTE_SPD * envS * (0.75 + 0.5 * clamp(hFast, 0.0, 1.0));
+    } else {
+        envA *= exp(-dt / NOTE_TAU);
+    }
+    imageStore(stImg, ivec2(16, 0), vec4(envA));
+    imageStore(stImg, ivec2(17, 0), vec4(hMean));
+    imageStore(stImg, ivec2(18, 0), vec4(hFast));
+    spd *= 1.0 + 0.25 * song_mix_pulse * songOk;
     float pb = imageLoad(stImg, ivec2(13, 0)).r + pdir * spd * dB;
     imageStore(stImg, ivec2(13, 0), vec4(pb));
     imageStore(stImg, ivec2(11, 0), vec4(pdir));
@@ -730,7 +815,7 @@ void main() {
     float hi = imageLoad(stImg, ivec2(0, 0)).r;
     hi += (max(u_presence, u_brilliance) - hi) * (1.0 - exp(-dt / F_HI_TAU));
     imageStore(stImg, ivec2(0, 0), vec4(hi));
-    float spin = 6.2831853 * pb / ORBIT_BEATS;
+    float spin = 6.2831853 * pb / ORBIT_BEATS + noteSwing;
 
     float state  = imageLoad(stImg, ivec2(3, 0)).r;
     float seen   = imageLoad(stImg, ivec2(4, 0)).r;
@@ -745,7 +830,7 @@ void main() {
     d -= N_MODES * floor(d / N_MODES + 0.5);
     if (abs(d) > 0.05) state += sign(d) * min(PUSH_RATE * dB, abs(d));
     else state += (-sin(state * 6.2831853) * WELL_G / 6.2831853) * dB;
-    state += KICK_WOBBLE * u_kick * u_kick * u_kick * sin(spin * 2.0) * dB;
+    state += KICK_WOBBLE * kickV * kickV * kickV * sin(spin * 2.0) * dB;
     state = mod(state, N_MODES);
     imageStore(stImg, ivec2(3, 0), vec4(state));
     imageStore(stImg, ivec2(4, 0), vec4(seen));
@@ -757,20 +842,27 @@ void main() {
     float wE = max(0.0, 1.0 - circDist(state, 4.0));
 
     float pocket = imageLoad(stImg, ivec2(7, 0)).r;
-    pocket += (POCKET_MAX * u_ms_cur_a.z - pocket) * (1.0 - exp(-dt / POCKET_TAU));
+    pocket += (POCKET_MAX * mix(u_ms_cur_a.z, song_mix_density, songOk) - pocket) * (1.0 - exp(-dt / POCKET_TAU));
     imageStore(stImg, ivec2(7, 0), vec4(pocket));
     float hat = imageLoad(stImg, ivec2(6, 0)).r;
-    float hatHit = (u_drum_high > hat + HAT_HIT) ? 1.0 : 0.0;
-    hat = max(u_drum_high, hat * exp(-dt / HAT_REL));
+    float sHatEnv = sHatOk > 0.5 ? clamp(song_hat_strength, 0.0, 1.0) * exp(-max(song_hat_since, 0.0) / HAT_REL) : 0.0;
+    float hatIn = max(u_drum_high, sHatEnv);
+    float hatHit = (hatIn > hat + HAT_HIT) ? 1.0 : 0.0;
+    if (sHatOk > 0.5 && song_hat_since < sHitWin) hatHit = 1.0;
+    hat = max(hatIn, hat * exp(-dt / HAT_REL));
     imageStore(stImg, ivec2(6, 0), vec4(hat));
+    float sSnareHit = (sSnareOk > 0.5 && song_snare_since < sHitWin) ? clamp(song_snare_strength, 0.0, 1.0) : 0.0;
     float roll = imageLoad(stImg, ivec2(10, 0)).r + HAT_SPIN * hatHit + HAWK_SPIN * (hawk > 0.0 ? dt : 0.0);
+    roll += SNARE_SPIN * sSnareHit;
     imageStore(stImg, ivec2(10, 0), vec4(roll));
     imageStore(wormImg, ivec2(4, 0), vec4(roll, 0.0, 0.0, 1.0));
-    float windup = (u_ms_source > 0.5 && u_ms_drop_in > 0.0)
-        ? 1.0 - smoothstep(0.0, WINDUP_BEATS * u_tbeat, u_ms_drop_in) : 0.0;
+    float dropInS = mix(u_ms_drop_in, song_drop_in, sDropOk);
+    float dropStr = sDropOk > 0.5 ? clamp(song_drop_next_strength, 0.0, 1.0) : 1.0;
+    float windup = ((sDropOk > 0.5 || u_ms_source > 0.5) && dropInS > 0.0)
+        ? (1.0 - smoothstep(0.0, WINDUP_BEATS * u_tbeat, dropInS)) * dropStr : 0.0;
 
     float t = pb * BIN_T;
-    float loud = clamp(0.5 * u_ms_cur_a.x + 0.5 * sb, 0.0, 1.0);
+    float loud = clamp(0.5 * mix(u_ms_cur_a.x, song_mix_energy, songOk) + 0.5 * sb, 0.0, 1.0);
     float sep0 = BIN_SEP0 + BIN_SEP1 * pow(sin(t * 0.5), 4.0) + BIN_KICK_SEP * sb;
     float press = imageLoad(stImg, ivec2(1, 0)).r;
     float close = 1.0 - smoothstep(SPONGE_NEAR, SPONGE_FAR, sep0);
@@ -829,8 +921,10 @@ void main() {
         float swA = imageLoad(stImg, ivec2(38, 0)).r, swB = imageLoad(stImg, ivec2(39, 0)).r;
         float swM = imageLoad(stImg, ivec2(40, 0)).r;
         figPhase += dB / figBeats(swB);
+        bool entryCue = imageLoad(stImg, ivec2(8, 0)).r > 0.5;
+        if (entryCue) { imageStore(stImg, ivec2(8, 0), vec4(0.0)); figPhase = max(figPhase, 1.0); }
         if (figPhase >= 1.0) {
-            figPhase -= 1.0;
+            figPhase = entryCue ? 0.0 : figPhase - 1.0;
             float figN = imageLoad(stImg, ivec2(41, 0)).r + 1.0;
             imageStore(stImg, ivec2(41, 0), vec4(figN));
 
@@ -846,7 +940,7 @@ void main() {
             bool phrasePeak = heavySec && (mod(figN, 3.0) < 0.5);
             bool livePeak   = (u_ms_cur_a.x * max(u_ms_cur_b.w, 0.0) + 0.35 * sb) > 0.68;
 
-            bool fireSpecial = (spCool < 0.5) && (secPunch || phrasePeak || livePeak);
+            bool fireSpecial = entryCue || ((spCool < 0.5) && (secPunch || phrasePeak || livePeak));
 
             swA = swB;
             swB = float(pickFigure(u_ms_sec_a, u_ms_sec_b, pR, pSpd, swB, figN, fireSpecial, u_ms_repeat, lastSp, figN));
@@ -908,17 +1002,20 @@ void main() {
     }
     float gooT   = imageLoad(stImg, ivec2(29, 0)).r;
     float dropSeen = imageLoad(stImg, ivec2(30, 0)).r;
-    float dropIn = u_ms_drop_in;
+    float dropIn = mix(u_ms_drop_in, song_drop_in, sDropOk);
     if (dropSeen > 0.0 && dropSeen < 1.0 && (dropIn < 0.0 || dropIn > dropSeen + 1.0)) {
         float dc = imageLoad(stImg, ivec2(37, 0)).r + 1.0;
         imageStore(stImg, ivec2(37, 0), vec4(dc));
-        if (mod(dc, 2.0) < 1.0) gooT = GOO_BEATS;
-        else imageStore(stImg, ivec2(32, 0), vec4(STIR_BEATS));
+        bool gooMove = (sDropOk > 0.5) ? (song_drop_kind < 0.5) : (mod(dc, 2.0) < 1.0);
+        float dLen = (sDropOk > 0.5) ? (0.55 + 0.45 * clamp(song_drop_strength, 0.0, 1.0)) : 1.0;
+        if (gooMove) { gooT = GOO_BEATS * dLen; imageStore(stImg, ivec2(44, 0), vec4(GOO_BEATS * dLen)); }
+        else { imageStore(stImg, ivec2(8, 0), vec4(1.0)); }
     }
     imageStore(stImg, ivec2(30, 0), vec4(dropIn));
     if (gooT > 0.0) {
-        float g = smoothstep(0.0, GOO_ATT, GOO_BEATS - gooT)
-                * (1.0 - smoothstep(GOO_BEATS - GOO_REL, GOO_BEATS, gooT));
+        float gooLen = max(imageLoad(stImg, ivec2(44, 0)).r, GOO_BEATS * 0.55);
+        float g = smoothstep(0.0, GOO_ATT, gooLen - gooT)
+                * (1.0 - smoothstep(gooLen - GOO_REL, gooLen, gooT));
         float ang = imageLoad(stImg, ivec2(31, 0)).r + GOO_W * g * dt;
         imageStore(stImg, ivec2(31, 0), vec4(ang));
         float R = GOO_R * g;
@@ -928,10 +1025,11 @@ void main() {
     }
     float stirT = imageLoad(stImg, ivec2(32, 0)).r;
     if (stirT > 0.0) {
+        float stirLen = max(imageLoad(stImg, ivec2(45, 0)).r, STIR_BEATS * 0.55);
         float clk = imageLoad(stImg, ivec2(34, 0)).r + dt;
         imageStore(stImg, ivec2(34, 0), vec4(clk));
-        float p    = clamp(1.0 - stirT / STIR_BEATS, 0.0, 1.0);
-        float gIn  = smoothstep(0.0, 1.0, STIR_BEATS - stirT);
+        float p    = clamp(1.0 - stirT / stirLen, 0.0, 1.0);
+        float gIn  = smoothstep(0.0, 1.0, stirLen - stirT);
         float rise = smoothstep(0.0, 0.62, p);
         float exit = smoothstep(0.64, 1.0, p);
         float y    = (rise - 0.5) * 2.0 * TORN_H * gIn + exit * TORN_EXIT_H;
@@ -945,6 +1043,10 @@ void main() {
     {
         float imp  = max(u_ms_sec_b.w, 0.0);
         float tens = u_ms_sec_b.z >= 0.0 ? 0.5 * (u_ms_sec_b.z + imp) : imp;
+        if (songOk > 0.5 && song_section_known > 1.5) {
+            imp  = clamp(song_section_impact, 0.0, 1.0);
+            tens = 0.5 * (clamp(song_section_tension, 0.0, 1.0) + imp);
+        }
         vec3 mood = vec3(0.5 * (max(u_ms_sec_a.x, 0.0) + max(u_ms_sec_a.y, 0.0)),
                          0.5 * (max(u_ms_sec_a.w, 0.0) + max(u_ms_sec_b.y, 0.0)),
                          tens);
@@ -952,6 +1054,7 @@ void main() {
         float seen = imageLoad(stImg, ivec2(57, 0)).r;
         float n0 = imageLoad(stImg, ivec2(58, 0)).r, n1 = imageLoad(stImg, ivec2(59, 0)).r;
         float flag = imageLoad(stImg, ivec2(63, 0)).r;
+        bool hcInit = flag < 0.5;
         if (flag < 0.5) {
             c0 = 0.0; c1 = 1.0; n0 = 0.0; n1 = 1.0; flag = 2.0; seen = u_ms_change;
             imageStore(stImg, ivec2(55, 0), vec4(c0)); imageStore(stImg, ivec2(56, 0), vec4(c1));
@@ -960,36 +1063,39 @@ void main() {
             imageStore(stImg, ivec2(60, 0), vec4(mood.x)); imageStore(stImg, ivec2(61, 0), vec4(mood.y));
             imageStore(stImg, ivec2(62, 0), vec4(mood.z));
         }
+        bool hvOk = heavy_now_known > 1.5;
+        float hv = hvOk ? clamp(heavy_now, 0.0, 1.0) : HC_HEAT_K * clamp(mood.x, 0.0, 1.0);
+        float band = imageLoad(stImg, ivec2(42, 0)).r, cand = imageLoad(stImg, ivec2(43, 0)).r;
+        float held = imageLoad(stImg, ivec2(46, 0)).r, gap = imageLoad(stImg, ivec2(47, 0)).r + dt;
+        if (hcInit) { band = float(hcBandRaw(hv)); cand = band; held = 0.0; gap = HC_MIN_GAP_S; }
+        {
+            int b = int(band + 0.5);
+            int raw = (hv < hcLo(b) - HC_HYST || hv > hcHi(b) + HC_HYST) ? hcBandRaw(hv) : b;
+            if (raw != int(cand + 0.5)) { cand = float(raw); held = 0.0; } else { held += dt; }
+            if (raw != b && held >= HC_HOLD_S && gap >= HC_MIN_GAP_S) { band = float(raw); gap = 0.0; }
+        }
+        imageStore(stImg, ivec2(42, 0), vec4(band)); imageStore(stImg, ivec2(43, 0), vec4(cand));
+        imageStore(stImg, ivec2(46, 0), vec4(held)); imageStore(stImg, ivec2(47, 0), vec4(gap));
         if (u_ms_change != seen) {
             seen = u_ms_change;
-            vec3 moodPrev = vec3(imageLoad(stImg, ivec2(60, 0)).r, imageLoad(stImg, ivec2(61, 0)).r,
-                                 imageLoad(stImg, ivec2(62, 0)).r);
-            int last = int(flag + 0.5) - 1;
-            bool hard = (moodPrev.x < UNI_LO && mood.x > UNI_HI) || (moodPrev.x > UNI_HI && mood.x < UNI_LO);
-            if (hard) {
-                bool hot = mood.x > UNI_HEAT;
-                n0 = float(hot ? UNI_HOT_A : UNI_CALM_A);
-                n1 = float(hot ? UNI_HOT_B : UNI_CALM_B);
-            } else if (last == 0) {
-                n1 = float(pickSingle(mood, int(c1 + 0.5), int(c0 + 0.5), u_ms_change));
-                flag = 2.0;
-            } else {
-                n0 = float(pickSingle(mood, int(c0 + 0.5), int(c1 + 0.5), u_ms_change));
-                flag = 1.0;
-            }
             imageStore(stImg, ivec2(57, 0), vec4(seen));
-            imageStore(stImg, ivec2(58, 0), vec4(n0)); imageStore(stImg, ivec2(59, 0), vec4(n1));
-            imageStore(stImg, ivec2(60, 0), vec4(mood.x)); imageStore(stImg, ivec2(61, 0), vec4(mood.y));
-            imageStore(stImg, ivec2(62, 0), vec4(mood.z));
         }
         imageStore(stImg, ivec2(63, 0), vec4(flag));
         float beatPrev = imageLoad(stImg, ivec2(23, 0)).r, beatNow = floor(u_beat_count);
         if (beatNow != beatPrev) {
+            ivec2 want = PHC_PAIR[clamp(int(band + 0.5), 0, 3)];
+            int a0 = int(c0 + 0.5), a1 = int(c1 + 0.5);
+            bool h0 = a0 == want.x || a0 == want.y, h1 = a1 == want.x || a1 == want.y;
+            if (h0 && h1 && a0 == a1) h1 = false;
+            if (!h1)      { n0 = c0; n1 = float((h0 && a0 == want.x) ? want.y : want.x); }
+            else if (!h0) { n1 = c1; n0 = float(a1 == want.x ? want.y : want.x); }
+            else          { n0 = c0; n1 = c1; }
+            imageStore(stImg, ivec2(58, 0), vec4(n0)); imageStore(stImg, ivec2(59, 0), vec4(n1));
             c0 = n0; c1 = n1;
             imageStore(stImg, ivec2(23, 0), vec4(beatNow));
             imageStore(stImg, ivec2(55, 0), vec4(c0)); imageStore(stImg, ivec2(56, 0), vec4(c1));
         }
-        float white = (rushT > 0.0 || gooT > 0.0) ? 1.0 : 0.0;
+        float white = 0.0;
         imageStore(wormImg, ivec2(5, 0), vec4(c0, white, c1, 1.0));
         imageStore(wormImg, ivec2(6, 0), vec4(PAL_COL[int(c0 + 0.5)], 1.0));
         imageStore(wormImg, ivec2(7, 0), vec4(PAL_COL[int(c1 + 0.5)], 1.0));

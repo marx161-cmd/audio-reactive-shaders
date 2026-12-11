@@ -739,3 +739,13 @@ float boxXW(float edge) { return edge * (BOX_ZN + CAM_D) / FOCAL; }
 float boxYW()           { return (BOX_ZN + CAM_D) / FOCAL; }
 #define SWARM_Z  2.05
 vec3 swarmCentre() { return transpose(camRot()) * vec3(0.0, 0.0, SWARM_Z) + vec3(0.0, CAM_TY, 0.0); }
+
+uniform float song_cached, song_playing;
+uniform float song_kick_since, song_kick_strength, song_kick_known;
+uniform float song_snare_since, song_snare_strength, song_snare_known;
+uniform float song_drop_since, song_drop_strength, song_drop_known;
+uniform float song_mix_density;
+uniform float song_section_vocals_share, song_section_guitar_share, song_section_piano_share;
+uniform float song_vocals_since, song_vocals_strength, song_vocals_known;
+uniform float song_guitar_since, song_guitar_strength, song_guitar_known;
+uniform float song_piano_since, song_piano_strength, song_piano_known;
