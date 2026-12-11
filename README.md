@@ -93,8 +93,8 @@ demolished into grains. The sun is drawn from real observed maps (photosphere
 and 304 Å chromosphere). The ships, modes and camera are played from a phone
 pad (see "Controls"). In FREE mode the mouse drags the moons' goal orbits on
 the map (`freegrab.py`). The autopilot ship (`autopilot.py`) needs the Rust
-pilot from the shader-rust crates, which are not published yet; without it
-that ship coasts.
+pilot (`ringbox_rs` from [shader-rust](https://github.com/marx161-cmd/shader-rust));
+without it that ship coasts.
 
 **Binary-Orrery** (`shaders/binary-orrery.mp`): two stars orbit their
 barycentre, each with its own planets, moons and Trojans on honest Kepler
@@ -343,6 +343,7 @@ GPL-3.0-or-later. See `LICENSE`.
 ## Related projects
 
 - [easyeffects-shader-bands](https://github.com/marx161-cmd/easyeffects-shader-bands) — patched EasyEffects that produces the 120-band `/dev/shm/shader_bands` feed these shaders read.
+- [shader-rust](https://github.com/marx161-cmd/shader-rust) — the optional Rust parts: the live music analysis process (`SHADER_AUDIO_RUST=1`) and the Ringbox world + autopilot.
 - [kn-analytic](https://github.com/marx161-cmd/kn-analytic) — the closed-form Kerr-Newman light paths used by Binary-Hole and Ringhole, with tests and a free-camera demo.
 
 ## Demo
