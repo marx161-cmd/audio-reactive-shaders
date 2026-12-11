@@ -347,6 +347,7 @@ GPL-3.0-or-later. See `LICENSE`.
 
 - [easyeffects-shader-bands](https://github.com/marx161-cmd/easyeffects-shader-bands) — patched EasyEffects that produces the 120-band `/dev/shm/shader_bands` feed these shaders read.
 - [ring-newman](https://github.com/marx161-cmd/ring-newman) — the Ringbox world (moons, grain ring, piloted ships) around a lensed Kerr-Newman black hole; a separate shader for this renderer.
+- [monsoon-raven](https://github.com/marx161-cmd/monsoon-raven) — a raven hunting down the real Grand Canyon under a satellite monsoon afternoon (6-DOF Rust flight model, F-16 and kayak modes); a separate shader for this renderer.
 - [shader-rust](https://github.com/marx161-cmd/shader-rust) — the optional Rust parts: the live music analysis process (`SHADER_AUDIO_RUST=1`) and the Ringbox world + autopilot.
 - [kn-analytic](https://github.com/marx161-cmd/kn-analytic) — the closed-form Kerr-Newman light paths used by Binary-Hole and Ringhole, with tests and a free-camera demo.
 
