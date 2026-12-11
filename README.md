@@ -194,9 +194,12 @@ song in `~/.local/share/shader-backdrop/features_v2/`. Without a pack every
 `song_*` value says "not known" and the shaders run on live audio as before.
 `SONG_INPUT_SPEC.md` is the full contract (names, layouts, "not known"
 values, timing); `analysis/song_read/SONG_READ.md` covers the `// READ` lines
-a shader uses to read single values from side files. The pipeline that
-builds packs from your music files (stem separation, beat tracking, notes,
-sections) is not in this repo yet.
+a shader uses to read single values from side files.
+
+To build packs for your own music: `python3 analysis/songpack.py song.flac`
+(stem separation with Demucs, beats with beat_this, notes with basic-pitch,
+drum hits with ADTOF, then bars, chords and sections; about 2.5 minutes per
+song on a 16 GB GPU). Setup, outputs and credits: `analysis/SONGPACK.md`.
 
 ## Requirements
 
